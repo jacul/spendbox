@@ -1,0 +1,5 @@
+/spendbox
+dist/
+*.pdf
+/data/
+.DS_Store

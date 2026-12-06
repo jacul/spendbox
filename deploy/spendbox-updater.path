@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch for human-triggered SpendBox Web UI update requests
+
+[Path]
+PathExists=/data/finance/state/update-request.json
+Unit=spendbox-updater.service
+
+[Install]
+WantedBy=multi-user.target

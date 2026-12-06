@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SpendBox — Self-Hosted Spending Analyzer</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div id="sync-banner" class="sync-banner hidden">
+    <div class="update-banner-inner">
+      <span><strong>Sync Warning:</strong> <span id="sync-banner-msg"></span></span>
+    </div>
+  </div>
+
+  <div id="update-banner" class="update-banner hidden">
+    <div class="update-banner-inner">
+      <span>
+        <strong>Update available:</strong>
+        <span id="update-ver-label"></span>
+        <span id="update-op-msg" class="muted"></span>
+      </span>
+      <div class="update-actions">
+        <a id="update-release-link" href="#" target="_blank" rel="noopener" class="btn btn-ghost btn-sm">Release Notes</a>
+        <button id="btn-trigger-update" class="btn btn-primary btn-sm">Update Now</button>
+      </div>
+    </div>
+  </div>
+
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-dot"></div>
+      <div>
+        <h1>SpendBox</h1>
+        <span id="version-tag" class="version-pill">v0.1.0</span>
+      </div>
+    </div>
+    <nav class="tabs" id="nav-tabs">
+      <button class="tab active" data-tab="overview">Overview</button>
+      <button class="tab" data-tab="label">Label Queue <span id="badge-uncat" class="badge hidden">0</span></button>
+      <button class="tab" data-tab="transactions">Transactions</button>
+      <button class="tab" data-tab="statements">Statements <span id="badge-review" class="badge badge-warn hidden">0</span></button>
+      <button class="tab" data-tab="rules">Rules</button>
+    </nav>
+    <div class="topbar-actions">
+      <button id="btn-scan" class="btn btn-ghost btn-sm" title="Scan Inbox folder for new PDFs">Scan Inbox</button>
+      <button id="btn-check-update" class="btn btn-ghost btn-sm" title="Check GitHub Releases">Check Update</button>
+      <button id="btn-logout" class="btn btn-ghost btn-sm hidden" title="Sign out">Sign Out</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="toast" class="toast hidden"></div>
+
+    <!-- OVERVIEW TAB -->
+    <section id="tab-overview" class="tab-panel active">
+      <div class="toolbar">
+        <div class="segmented" id="granularity-picker">
+          <button class="seg active" data-g="monthly">Monthly</button>
+          <button class="seg" data-g="quarterly">Quarterly</button>
+          <button class="seg" data-g="yearly">Yearly</button>
+        </div>
+        <div class="toolbar-right">
+          <label class="inline-label">Period:
+            <select id="period-select"></select>
+          </label>
+        </div>
+      </div>
+
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">Total Income</div>
+          <div id="kpi-income" class="kpi-value positive">$0.00</div>
+          <div id="kpi-period-label" class="kpi-sub">All periods</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Net Spending</div>
+          <div id="kpi-spend" class="kpi-value">$0.00</div>
+          <div id="kpi-tx-count" class="kpi-sub">0 transactions</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Net Savings</div>
+          <div id="kpi-savings" class="kpi-value">$0.00</div>
+          <div id="kpi-savings-rate" class="kpi-sub">0.0% savings rate</div>
+        </div>
+        <div class="kpi-card clickable" id="kpi-uncat-card">
+          <div class="kpi-label">Needs Labeling</div>
+          <div id="kpi-uncat" class="kpi-value warn">0</div>
+          <div class="kpi-sub">Click to open Label Queue</div>
+        </div>
+      </div>
+
+      <div class="charts-grid">
+        <div class="card">
+          <div class="card-header">
+            <h2>Income vs. Net Spending</h2>
+            <span class="muted small">Grouped by transaction date · click a bar to filter</span>
+          </div>
+          <div id="trend-chart" class="chart-box"></div>
+        </div>
+        <div class="card">
+          <div class="card-header">
+            <h2>Category Breakdown</h2>
+            <span class="muted small">Refunds netted · click a category to drill down</span>
+          </div>
+          <div id="category-breakdown" class="cat-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- LABEL QUEUE TAB -->
+    <section id="tab-label" class="tab-panel">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Human Labeling Queue</h2>
+            <p class="muted small">Label one-off charges (like Target/Amazon/Venmo) individually, or save a merchant rule to auto-categorize all matching items now and in future statements.</p>
+          </div>
+          <span id="label-queue-count" class="pill">0 uncategorized</span>
+        </div>
+        <div id="label-queue-list" class="queue-list"></div>
+      </div>
+    </section>
+
+    <!-- TRANSACTIONS TAB -->
+    <section id="tab-transactions" class="tab-panel">
+      <div class="card">
+        <div class="toolbar wrap">
+          <input id="tx-search" type="search" placeholder="Search merchant or description..." class="input">
+          <select id="tx-cat-filter" class="input"></select>
+          <select id="tx-acct-filter" class="input"></select>
+          <button id="tx-clear-filters" class="btn btn-ghost btn-sm">Clear Filters</button>
+          <span id="tx-result-count" class="muted small ml-auto">0 rows</span>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Date</th>
+                <th>Account</th>
+                <th>Description</th>
+                <th>Category</th>
+                <th class="num">Amount</th>
+              </tr>
+            </thead>
+            <tbody id="tx-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- STATEMENTS & NEEDS REVIEW TAB -->
+    <section id="tab-statements" class="tab-panel">
+      <div id="needs-review-card" class="card warn-border hidden">
+        <div class="card-header">
+          <h2>Needs Review (Failed Parsing or Checksum)</h2>
+          <span class="muted small">Files moved to sync/NeedsReview/</span>
+        </div>
+        <div id="needs-review-list"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>Archived Statements</h2>
+          <span class="muted small">Verified penny-exact against statement summary totals</span>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Month</th>
+                <th>Account</th>
+                <th>Closing Date</th>
+                <th class="num">Rows</th>
+                <th class="num">Debits</th>
+                <th class="num">Credits</th>
+                <th>Reconciliation</th>
+              </tr>
+            </thead>
+            <tbody id="stmt-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- RULES TAB -->
+    <section id="tab-rules" class="tab-panel">
+      <div class="card">
+        <div class="card-header">
+          <h2>Merchant Categorization Rules</h2>
+          <span class="muted small">Stored in plain YAML at config/rules.yaml · prefix with <code>re:</code> for regex</span>
+        </div>
+        <form id="rule-form" class="rule-form">
+          <input id="rule-pattern" type="text" placeholder="Merchant substring (e.g. TRADER JOE) or re:^UBER" class="input" required>
+          <select id="rule-category" class="input" required></select>
+          <button type="submit" class="btn btn-primary btn-sm">Add Rule</button>
+        </form>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Pattern</th>
+                <th>Category</th>
+                <th>Source</th>
+                <th class="num">Action</th>
+              </tr>
+            </thead>
+            <tbody id="rules-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- LOGIN OVERLAY (shown only when built-in password auth is enabled) -->
+  <div id="login-modal" class="modal hidden">
+    <form id="login-form" class="modal-card">
+      <h3>Sign in to SpendBox</h3>
+      <p class="muted small">Enter your SpendBox password to unlock financial analytics.</p>
+      <input id="login-password" type="password" class="input" placeholder="Password" autocomplete="current-password" required style="width:100%;margin-top:8px;">
+      <div id="login-error" class="small warn hidden" style="margin-top:8px;"></div>
+      <div class="modal-actions">
+        <button type="submit" class="btn btn-primary">Sign In</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- UPDATE CONFIRMATION MODAL -->
+  <div id="update-modal" class="modal hidden">
+    <div class="modal-card">
+      <h3>Confirm Manual Update</h3>
+      <p>Update SpendBox to <strong id="modal-target-ver"></strong>?</p>
+      <p class="muted small">This queues the root-owned <code>spendbox-updater.service</code>, which verifies SHA256SUMS, snapshots <code>/data/finance</code>, restarts the service, and automatically rolls back if health checks fail.</p>
+      <div class="modal-actions">
+        <button id="modal-cancel" class="btn btn-ghost">Cancel</button>
+        <button id="modal-confirm" class="btn btn-primary">Apply Update</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,207 @@
+package web_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"spendbox/internal/auth"
+	"spendbox/internal/categorizer"
+	"spendbox/internal/config"
+	"spendbox/internal/ingest"
+	"spendbox/internal/model"
+	"spendbox/internal/pdf"
+	"spendbox/internal/store"
+	"spendbox/internal/updater"
+	"spendbox/internal/web"
+)
+
+func TestWebAPICSRFLabelAndUpdateQueue(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.DefaultConfig(tmp)
+	cfg.StableWaitSec = 0
+	cfg.Update.GitHubRepo = "owner/spendbox"
+
+	st, err := store.Open(cfg.DataDir, 5)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	_ = st.SaveAccounts([]model.Account{{
+		Slug: "summit-card", Name: "Summit", Institution: "Summit Card",
+		Type: model.AccountCreditCard, Last4: "8821", ParserProfile: "standard_cc",
+		MatchKeywords: []string{"Summit Card"},
+	}})
+	reg, _ := pdf.NewRegistry(nil)
+	ing, _ := ingest.New(cfg, st, reg)
+	_ = pdf.WriteSyntheticPDF(filepath.Join(cfg.SyncDir, "Inbox", "stmt.pdf"), []string{
+		"Summit Card Statement",
+		"Account Ending In: 8821",
+		"Statement Closing Date: 2026-11-28",
+		"Previous Balance: $0.00",
+		"Payments & Credits: $0.00",
+		"Total Purchases: $42.00",
+		"New Balance: $42.00",
+		"",
+		"2026-11-10   SQ *BLUE BOTTLE COFFEE            12.00",
+		"2026-11-15   SQ *BLUE BOTTLE COFFEE            30.00",
+	})
+	ing.ScanOnce(context.Background())
+
+	upd := updater.New("v0.1.0", cfg.Update, cfg.DataDir)
+	srv := web.New("v0.1.0", st, categorizer.New(), ing, upd)
+
+	// 1. Bootstrap gives CSRF token
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/bootstrap", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("bootstrap status=%d", rec.Code)
+	}
+	var boot struct {
+		CSRFToken string `json:"csrf_token"`
+	}
+	_ = json.NewDecoder(rec.Body).Decode(&boot)
+	if boot.CSRFToken == "" {
+		t.Fatal("missing csrf_token")
+	}
+
+	// 2. POST without CSRF token must be rejected (403)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/scan", nil))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 without CSRF token, got %d", rec.Code)
+	}
+
+	// 3. Label one Blue Bottle transaction with save_rule=true -> both transactions become "dining"
+	txs := st.AllRawTransactions()
+	if len(txs) != 2 {
+		t.Fatalf("expected 2 txs, got %d", len(txs))
+	}
+	body, _ := json.Marshal(map[string]any{
+		"transaction_id": txs[0].ID,
+		"category_id":    "dining",
+		"save_rule":      true,
+		"rule_pattern":   "BLUE BOTTLE",
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/label", bytes.NewReader(body))
+	req.Header.Set("X-SpendBox-CSRF", boot.CSRFToken)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("label failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/summary?granularity=monthly&period=2026-11", nil))
+	var sum struct {
+		UncategorizedCnt int   `json:"uncategorized_count"`
+		TotalSpendCents  int64 `json:"total_spend_cents"`
+	}
+	_ = json.NewDecoder(rec.Body).Decode(&sum)
+	if sum.UncategorizedCnt != 0 || sum.TotalSpendCents != 4200 {
+		t.Fatalf("expected 0 uncategorized and 4200 cents spend, got %+v", sum)
+	}
+
+	// 4. Update trigger rejects non-semver tags, rejects downgrades, and queues newer semver tags
+	badReq := httptest.NewRequest(http.MethodPost, "/api/update/trigger", bytes.NewBufferString(`{"version":"../../evil"}`))
+	badReq.Header.Set("X-SpendBox-CSRF", boot.CSRFToken)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, badReq)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid version tag, got %d", rec.Code)
+	}
+
+	downReq := httptest.NewRequest(http.MethodPost, "/api/update/trigger", bytes.NewBufferString(`{"version":"v0.0.9"}`))
+	downReq.Header.Set("X-SpendBox-CSRF", boot.CSRFToken)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, downReq)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for downgrade version tag, got %d", rec.Code)
+	}
+
+	goodReq := httptest.NewRequest(http.MethodPost, "/api/update/trigger", bytes.NewBufferString(`{"version":"v0.2.0"}`))
+	goodReq.Header.Set("X-SpendBox-CSRF", boot.CSRFToken)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, goodReq)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 for valid update trigger, got %d %s", rec.Code, rec.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(cfg.DataDir, "state", "update-request.json")); err != nil {
+		t.Fatalf("expected update-request.json to be written: %v", err)
+	}
+}
+
+func TestPasswordAuthInternalScanAndSymlinkBackupDefense(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.DefaultConfig(tmp)
+	cfg.StableWaitSec = 0
+	st, err := store.Open(cfg.DataDir, 5)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	reg, _ := pdf.NewRegistry(nil)
+	ing, _ := ingest.New(cfg, st, reg)
+	upd := updater.New("v0.1.0", cfg.Update, cfg.DataDir)
+
+	hash, err := auth.HashPassword("super-secret-pass")
+	if err != nil {
+		t.Fatalf("hash password: %v", err)
+	}
+	srv := web.New("v0.1.0", st, categorizer.New(), ing, upd, web.Options{
+		PasswordHash:  hash,
+		InternalToken: "internal-sync-secret",
+	})
+
+	// Unauthenticated /api/bootstrap must return 401
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/bootstrap", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 unauthenticated bootstrap, got %d", rec.Code)
+	}
+
+	// Wrong password returns 401
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/auth/login", bytes.NewBufferString(`{"password":"wrong-password"}`)))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 wrong password, got %d", rec.Code)
+	}
+
+	// Correct password sets HttpOnly session cookie and unlocks /api/bootstrap
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/auth/login", bytes.NewBufferString(`{"password":"super-secret-pass"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 login, got %d", rec.Code)
+	}
+	cookies := rec.Result().Cookies()
+	if len(cookies) == 0 || !cookies[0].HttpOnly {
+		t.Fatalf("expected HttpOnly session cookie, got %+v", cookies)
+	}
+	bootReq := httptest.NewRequest(http.MethodGet, "/api/bootstrap", nil)
+	bootReq.AddCookie(cookies[0])
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, bootReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 authenticated bootstrap, got %d", rec.Code)
+	}
+
+	// Internal token unlocks POST /api/scan without browser session/CSRF
+	scanReq := httptest.NewRequest(http.MethodPost, "/api/scan", nil)
+	scanReq.Header.Set("X-SpendBox-Internal-Token", "internal-sync-secret")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, scanReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 internal scan, got %d", rec.Code)
+	}
+
+	// CreateBackup must refuse symlinks planted inside state/
+	if err := os.Symlink("/etc/hostname", filepath.Join(cfg.DataDir, "state", "evil-link")); err != nil {
+		t.Fatalf("create symlink: %v", err)
+	}
+	if _, err := st.CreateBackup("symlink-test"); err == nil {
+		t.Fatal("expected CreateBackup to refuse symlink, but it succeeded")
+	}
+}

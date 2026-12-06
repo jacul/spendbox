@@ -1,0 +1,9 @@
+[Unit]
+Description=SpendBox Human-Triggered Updater (Root One-Shot)
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+EnvironmentFile=-/etc/spendbox/env
+ExecStart=/usr/local/bin/spendbox apply-update -config /etc/spendbox/config.yaml -data /data/finance

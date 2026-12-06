@@ -1,0 +1,501 @@
+const state = {
+  csrfToken: "",
+  version: "",
+  accounts: [],
+  categories: [],
+  granularity: "monthly",
+  period: "all",
+  summary: null,
+  updateStatus: null,
+  txFilters: { category: "all", account: "all", q: "" },
+};
+
+function fmtCents(cents, showPlus = false) {
+  const neg = cents < 0;
+  const abs = Math.abs(cents);
+  const formatted = "$" + (abs / 100).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  if (neg) return "-" + formatted;
+  if (showPlus && cents > 0) return "+" + formatted;
+  return formatted;
+}
+
+function esc(str) {
+  return String(str ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function toast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.classList.remove("hidden");
+  clearTimeout(window._toastTimer);
+  window._toastTimer = setTimeout(() => el.classList.add("hidden"), 3500);
+}
+
+async function api(path, opts = {}) {
+  const headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
+  if (opts.method && opts.method !== "GET") {
+    headers["X-SpendBox-CSRF"] = state.csrfToken;
+  }
+  const resp = await fetch(path, { ...opts, headers });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+  return data;
+}
+
+function catById(id) {
+  return state.categories.find((c) => c.id === id);
+}
+
+function switchTab(tabName) {
+  document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
+  document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tabName}`));
+  if (tabName === "label") loadLabelQueue();
+  if (tabName === "transactions") loadTransactions();
+  if (tabName === "statements") loadStatements();
+  if (tabName === "rules") loadRules();
+}
+
+function renderUpdateBanner(u) {
+  state.updateStatus = u;
+  const banner = document.getElementById("update-banner");
+  if (!u || (!u.update_available && !u.last_op_state)) {
+    banner.classList.add("hidden");
+    return;
+  }
+  if (u.update_available || u.last_op_state === "queued" || u.last_op_state === "applying") {
+    banner.classList.remove("hidden");
+    document.getElementById("update-ver-label").textContent = u.latest_version ? `${u.current_version} → ${u.latest_version}` : u.current_version;
+    document.getElementById("update-op-msg").textContent = u.last_op_message ? ` · ${u.last_op_message}` : "";
+    const link = document.getElementById("update-release-link");
+    if (u.release_url) {
+      link.href = u.release_url;
+      link.classList.remove("hidden");
+    } else {
+      link.classList.add("hidden");
+    }
+  } else {
+    banner.classList.add("hidden");
+  }
+}
+
+function renderSyncBanner(sync) {
+  const banner = document.getElementById("sync-banner");
+  const msg = document.getElementById("sync-banner-msg");
+  if (!sync || !sync.state) {
+    banner.classList.add("hidden");
+    return;
+  }
+  const updated = sync.updated_at ? new Date(sync.updated_at) : null;
+  const stale = updated && (Date.now() - updated.getTime()) > 24 * 60 * 60 * 1000;
+  if (sync.state === "failed") {
+    msg.textContent = `${sync.message || "Last rclone sync failed"} (${updated ? updated.toLocaleString() : "unknown time"})`;
+    banner.classList.remove("hidden");
+  } else if (stale) {
+    msg.textContent = `Last sync was over 24 hours ago (${updated.toLocaleString()})`;
+    banner.classList.remove("hidden");
+  } else {
+    banner.classList.add("hidden");
+  }
+}
+
+async function bootstrap() {
+  const auth = await api("/api/auth/status");
+  if (auth.auth_enabled && !auth.authenticated) {
+    document.getElementById("login-modal").classList.remove("hidden");
+    document.getElementById("login-password").focus();
+    return;
+  }
+  document.getElementById("login-modal").classList.add("hidden");
+
+  const data = await api("/api/bootstrap");
+  state.csrfToken = data.csrf_token;
+  state.version = data.version;
+  state.accounts = data.accounts || [];
+  state.categories = data.categories || [];
+  document.getElementById("version-tag").textContent = data.version;
+  document.getElementById("btn-logout").classList.toggle("hidden", !data.auth_enabled);
+
+  const badgeRev = document.getElementById("badge-review");
+  if (data.needs_review > 0) {
+    badgeRev.textContent = data.needs_review;
+    badgeRev.classList.remove("hidden");
+  } else {
+    badgeRev.classList.add("hidden");
+  }
+
+  populateSelects();
+  renderUpdateBanner(data.update);
+  renderSyncBanner(data.sync_status);
+  await loadSummary();
+}
+
+function populateSelects() {
+  const catFilter = document.getElementById("tx-cat-filter");
+  catFilter.innerHTML = `<option value="all">All Categories</option><option value="uncategorized">Uncategorized</option>` +
+    state.categories.map((c) => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join("");
+
+  const acctFilter = document.getElementById("tx-acct-filter");
+  acctFilter.innerHTML = `<option value="all">All Accounts</option>` +
+    state.accounts.map((a) => `<option value="${esc(a.slug)}">${esc(a.name)}</option>`).join("");
+
+  const ruleCat = document.getElementById("rule-category");
+  ruleCat.innerHTML = state.categories.map((c) => `<option value="${esc(c.id)}">${esc(c.name)} (${esc(c.kind)})</option>`).join("");
+}
+
+async function loadSummary() {
+  const q = new URLSearchParams({ granularity: state.granularity, period: state.period });
+  const s = await api(`/api/summary?${q.toString()}`);
+  state.summary = s;
+
+  // Populate period dropdown
+  const sel = document.getElementById("period-select");
+  sel.innerHTML = `<option value="all">All Periods</option>` +
+    (s.available_periods || []).map((p) => `<option value="${esc(p)}">${esc(p)}</option>`).join("");
+  if ((s.available_periods || []).includes(state.period)) {
+    sel.value = state.period;
+  } else {
+    state.period = "all";
+    sel.value = "all";
+  }
+
+  document.getElementById("kpi-income").textContent = fmtCents(s.total_income_cents);
+  document.getElementById("kpi-spend").textContent = fmtCents(s.total_spend_cents);
+  const savEl = document.getElementById("kpi-savings");
+  savEl.textContent = fmtCents(s.net_savings_cents, true);
+  savEl.className = "kpi-value " + (s.net_savings_cents >= 0 ? "positive" : "warn");
+  document.getElementById("kpi-savings-rate").textContent = `${s.savings_rate_pct.toFixed(1)}% savings rate`;
+  document.getElementById("kpi-period-label").textContent = s.selected_period === "all" ? `All (${s.statement_count} statements)` : s.selected_period;
+  document.getElementById("kpi-tx-count").textContent = `${s.transaction_count} transactions`;
+  document.getElementById("kpi-uncat").textContent = s.uncategorized_count;
+
+  const badgeUncat = document.getElementById("badge-uncat");
+  if (s.uncategorized_count > 0) {
+    badgeUncat.textContent = s.uncategorized_count;
+    badgeUncat.classList.remove("hidden");
+  } else {
+    badgeUncat.classList.add("hidden");
+  }
+
+  renderTrendChart(s.periods || []);
+  renderCategories(s.categories || []);
+}
+
+function renderTrendChart(periods) {
+  const box = document.getElementById("trend-chart");
+  if (!periods.length) {
+    box.innerHTML = `<div class="muted small" style="padding:40px 0;text-align:center;">No statements ingested yet. Drop PDFs in sync/Inbox/ and click Scan Inbox.</div>`;
+    return;
+  }
+  const W = 620, H = 240, padL = 56, padR = 16, padT = 18, padB = 34;
+  const chartW = W - padL - padR;
+  const chartH = H - padT - padB;
+  const maxVal = Math.max(100, ...periods.flatMap((p) => [p.income_cents, p.net_spend_cents]));
+  const slotW = chartW / periods.length;
+  const barW = Math.min(28, Math.max(8, slotW * 0.34));
+
+  let grid = "";
+  for (let i = 0; i <= 4; i++) {
+    const y = padT + chartH - (chartH * i) / 4;
+    const val = (maxVal * i) / 4;
+    grid += `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="#2a3142" stroke-dasharray="3,3" />`;
+    grid += `<text x="${padL - 6}" y="${y + 4}" text-anchor="end" fill="#8b95a8" font-size="10">$${Math.round(val / 100).toLocaleString()}</text>`;
+  }
+
+  let bars = "";
+  periods.forEach((p, idx) => {
+    const cx = padL + slotW * idx + slotW / 2;
+    const incH = (Math.max(0, p.income_cents) / maxVal) * chartH;
+    const spdH = (Math.max(0, p.net_spend_cents) / maxVal) * chartH;
+    const selected = state.period === p.period;
+    const spendColor = selected ? "#818cf8" : "#6366f1";
+    bars += `<g class="bar-group" data-period="${esc(p.period)}">
+      <title>${esc(p.period)}&#10;Income: ${fmtCents(p.income_cents)}&#10;Spend: ${fmtCents(p.net_spend_cents)}&#10;Savings: ${fmtCents(p.net_savings_cents, true)}</title>
+      <rect x="${cx - barW - 2}" y="${padT + chartH - incH}" width="${barW}" height="${incH}" rx="3" fill="#10b981" opacity="${selected ? 1 : 0.78}" />
+      <rect class="spend-bar" x="${cx + 2}" y="${padT + chartH - spdH}" width="${barW}" height="${spdH}" rx="3" fill="${spendColor}" />
+      <text x="${cx}" y="${H - 12}" text-anchor="middle" fill="${selected ? "#e6eaf2" : "#8b95a8"}" font-size="10" font-weight="${selected ? "700" : "400"}">${esc(p.period)}</text>
+    </g>`;
+  });
+
+  const legend = `<g transform="translate(${W - 165}, 4)">
+    <rect width="10" height="10" rx="2" fill="#10b981"/><text x="14" y="9" fill="#8b95a8" font-size="10">Income</text>
+    <rect x="66" width="10" height="10" rx="2" fill="#6366f1"/><text x="80" y="9" fill="#8b95a8" font-size="10">Net Spend</text>
+  </g>`;
+
+  box.innerHTML = `<svg viewBox="0 0 ${W} ${H}">${grid}${bars}${legend}</svg>`;
+  box.querySelectorAll(".bar-group").forEach((g) => {
+    g.addEventListener("click", () => {
+      const p = g.dataset.period;
+      state.period = state.period === p ? "all" : p;
+      loadSummary();
+    });
+  });
+}
+
+function renderCategories(cats) {
+  const box = document.getElementById("category-breakdown");
+  if (!cats.length) {
+    box.innerHTML = `<div class="muted small">No spending in this period.</div>`;
+    return;
+  }
+  const maxCents = Math.max(1, ...cats.map((c) => Math.max(0, c.net_spend_cents)));
+  box.innerHTML = cats.map((c) => {
+    const pct = Math.max(0, Math.min(100, (c.net_spend_cents / maxCents) * 100));
+    return `<div class="cat-row" data-cat="${esc(c.category_id)}">
+      <div class="cat-top">
+        <span class="cat-name"><span class="cat-dot" style="background:${esc(c.color)}"></span>${esc(c.name)} <span class="muted small">(${c.tx_count})</span></span>
+        <span class="num"><strong>${fmtCents(c.net_spend_cents)}</strong> <span class="muted small">${c.share_pct.toFixed(1)}%</span></span>
+      </div>
+      <div class="cat-bar-bg"><div class="cat-bar-fill" style="width:${pct.toFixed(1)}%;background:${esc(c.color)}"></div></div>
+    </div>`;
+  }).join("");
+
+  box.querySelectorAll(".cat-row").forEach((row) => {
+    row.addEventListener("click", () => {
+      state.txFilters.category = row.dataset.cat;
+      document.getElementById("tx-cat-filter").value = row.dataset.cat;
+      switchTab("transactions");
+    });
+  });
+}
+
+async function loadLabelQueue() {
+  const data = await api("/api/transactions?uncategorized=true");
+  const list = document.getElementById("label-queue-list");
+  document.getElementById("label-queue-count").textContent = `${data.count} uncategorized`;
+  if (!data.transactions.length) {
+    list.innerHTML = `<div class="muted small" style="padding:18px 0;">All caught up! Every transaction is categorized.</div>`;
+    return;
+  }
+  const catOptions = state.categories.map((c) => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join("");
+  list.innerHTML = data.transactions.map((tx) => `
+    <div class="queue-item" data-id="${esc(tx.id)}">
+      <div>
+        <div class="queue-meta">
+          <span>${esc(tx.date)}</span>
+          <span>${esc(tx.account_slug)}</span>
+          <strong class="${tx.amount_cents >= 0 ? "positive" : ""}">${fmtCents(tx.amount_cents, true)}</strong>
+        </div>
+        <div class="queue-desc">${esc(tx.description)}</div>
+        <div class="muted small">Rule key: <code>${esc(tx.merchant_key)}</code></div>
+      </div>
+      <div class="queue-controls">
+        <select class="q-cat">${catOptions}</select>
+        <input class="input q-pattern" type="text" value="${esc(tx.merchant_key)}" title="Pattern saved if clicking Label & Save Rule" style="width:170px;">
+        <button class="btn btn-ghost btn-sm q-once">Label Once</button>
+        <button class="btn btn-primary btn-sm q-rule">Label &amp; Save Rule</button>
+      </div>
+    </div>
+  `).join("");
+
+  list.querySelectorAll(".queue-item").forEach((item) => {
+    const txId = item.dataset.id;
+    const sel = item.querySelector(".q-cat");
+    const pat = item.querySelector(".q-pattern");
+    item.querySelector(".q-once").addEventListener("click", async () => {
+      await api("/api/label", { method: "POST", body: JSON.stringify({ transaction_id: txId, category_id: sel.value, save_rule: false }) });
+      toast("Transaction labeled");
+      await Promise.all([loadLabelQueue(), loadSummary()]);
+    });
+    item.querySelector(".q-rule").addEventListener("click", async () => {
+      await api("/api/label", { method: "POST", body: JSON.stringify({ transaction_id: txId, category_id: sel.value, save_rule: true, rule_pattern: pat.value }) });
+      toast(`Saved rule "${pat.value}" → ${sel.value}`);
+      await Promise.all([loadLabelQueue(), loadSummary()]);
+    });
+  });
+}
+
+async function loadTransactions() {
+  const q = new URLSearchParams({
+    granularity: state.granularity,
+    period: state.period,
+    category: state.txFilters.category,
+    account: state.txFilters.account,
+    q: state.txFilters.q,
+  });
+  const data = await api(`/api/transactions?${q.toString()}`);
+  document.getElementById("tx-result-count").textContent = `${data.count} rows (${state.period})`;
+  const tbody = document.getElementById("tx-tbody");
+  const catOptions = `<option value="">— Uncategorized —</option>` +
+    state.categories.map((c) => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join("");
+
+  tbody.innerHTML = data.transactions.map((tx) => `
+    <tr>
+      <td>${esc(tx.date)}</td>
+      <td><span class="pill">${esc(tx.account_slug)}</span></td>
+      <td>
+        <div>${esc(tx.description)}</div>
+        ${tx.transfer_pair_id ? `<div class="muted small">Paired transfer (${esc(tx.transfer_pair_id)})</div>` : ""}
+      </td>
+      <td>
+        <select class="tx-inline-cat" data-id="${esc(tx.id)}">${catOptions}</select>
+        ${tx.category_source ? `<span class="muted small" style="margin-left:4px;">${esc(tx.category_source)}</span>` : ""}
+      </td>
+      <td class="num ${tx.amount_cents >= 0 ? "positive" : ""}">${fmtCents(tx.amount_cents, true)}</td>
+    </tr>
+  `).join("");
+
+  tbody.querySelectorAll(".tx-inline-cat").forEach((sel, idx) => {
+    sel.value = data.transactions[idx].category_id || "";
+    sel.addEventListener("change", async () => {
+      if (!sel.value) return;
+      await api("/api/label", { method: "POST", body: JSON.stringify({ transaction_id: sel.dataset.id, category_id: sel.value, save_rule: false }) });
+      toast("Category updated");
+      await loadSummary();
+    });
+  });
+}
+
+async function loadStatements() {
+  const [stmts, rev] = await Promise.all([api("/api/statements"), api("/api/needs-review")]);
+  const revCard = document.getElementById("needs-review-card");
+  const revList = document.getElementById("needs-review-list");
+  if (rev.items.length) {
+    revCard.classList.remove("hidden");
+    revList.innerHTML = rev.items.map((it) => `
+      <div class="review-item">
+        <div>
+          <strong>${esc(it.filename)}</strong>
+          ${it.account_slug ? `<span class="pill">${esc(it.account_slug)}</span>` : ""}
+          <div class="small warn">${esc(it.reason)}</div>
+        </div>
+        <button class="btn btn-ghost btn-sm dismiss-rev" data-sha="${esc(it.sha256)}">Dismiss &amp; Allow Re-Ingest</button>
+      </div>
+    `).join("");
+    revList.querySelectorAll(".dismiss-rev").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await api("/api/needs-review/dismiss", { method: "POST", body: JSON.stringify({ sha256: btn.dataset.sha }) });
+        toast("Dismissed review item");
+        await Promise.all([loadStatements(), bootstrap()]);
+      });
+    });
+  } else {
+    revCard.classList.add("hidden");
+  }
+
+  const tbody = document.getElementById("stmt-tbody");
+  tbody.innerHTML = stmts.statements.map((st) => `
+    <tr>
+      <td><strong>${esc(st.statement_month)}</strong></td>
+      <td><span class="pill">${esc(st.account_slug)}</span></td>
+      <td>${esc(st.closing_date)}</td>
+      <td class="num">${st.transactions.length}</td>
+      <td class="num">${fmtCents(st.reconciliation.parsed_debits_cents)}</td>
+      <td class="num positive">${fmtCents(st.reconciliation.parsed_credits_cents)}</td>
+      <td><span class="pill ${st.reconciliation.passed ? "pill-ok" : "pill-warn"}">${esc(st.reconciliation.message)}</span></td>
+    </tr>
+  `).join("");
+}
+
+async function loadRules() {
+  const data = await api("/api/rules");
+  const tbody = document.getElementById("rules-tbody");
+  tbody.innerHTML = (data.rules || []).map((r) => {
+    const cat = catById(r.category_id);
+    return `<tr>
+      <td><code>${esc(r.pattern)}</code></td>
+      <td>${esc(cat ? cat.name : r.category_id)}</td>
+      <td class="muted">${esc(r.source || "user")}</td>
+      <td class="num"><button class="btn btn-danger btn-sm del-rule" data-id="${esc(r.id)}">Delete</button></td>
+    </tr>`;
+  }).join("");
+  tbody.querySelectorAll(".del-rule").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      await api(`/api/rules/${encodeURIComponent(btn.dataset.id)}`, { method: "DELETE" });
+      toast("Rule deleted");
+      await Promise.all([loadRules(), loadSummary()]);
+    });
+  });
+}
+
+// Wire up UI events
+document.querySelectorAll("#nav-tabs .tab").forEach((btn) => {
+  btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+});
+document.querySelectorAll("#granularity-picker .seg").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll("#granularity-picker .seg").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    state.granularity = btn.dataset.g;
+    state.period = "all";
+    loadSummary();
+  });
+});
+document.getElementById("period-select").addEventListener("change", (e) => {
+  state.period = e.target.value;
+  loadSummary();
+});
+document.getElementById("kpi-uncat-card").addEventListener("click", () => switchTab("label"));
+
+document.getElementById("tx-search").addEventListener("input", (e) => { state.txFilters.q = e.target.value; loadTransactions(); });
+document.getElementById("tx-cat-filter").addEventListener("change", (e) => { state.txFilters.category = e.target.value; loadTransactions(); });
+document.getElementById("tx-acct-filter").addEventListener("change", (e) => { state.txFilters.account = e.target.value; loadTransactions(); });
+document.getElementById("tx-clear-filters").addEventListener("click", () => {
+  state.txFilters = { category: "all", account: "all", q: "" };
+  document.getElementById("tx-search").value = "";
+  document.getElementById("tx-cat-filter").value = "all";
+  document.getElementById("tx-acct-filter").value = "all";
+  loadTransactions();
+});
+
+document.getElementById("rule-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const pattern = document.getElementById("rule-pattern").value.trim();
+  const category_id = document.getElementById("rule-category").value;
+  if (!pattern) return;
+  await api("/api/rules", { method: "POST", body: JSON.stringify({ pattern, category_id }) });
+  document.getElementById("rule-pattern").value = "";
+  toast("Rule added");
+  await Promise.all([loadRules(), loadSummary()]);
+});
+
+document.getElementById("btn-scan").addEventListener("click", async () => {
+  try {
+    const res = await api("/api/scan", { method: "POST" });
+    toast(`Scan done: ${res.ingested} ingested, ${res.needs_review} needs review, ${res.skipped} skipped`);
+    await bootstrap();
+  } catch (e) { toast(`Scan failed: ${e.message}`); }
+});
+
+document.getElementById("btn-check-update").addEventListener("click", async () => {
+  try {
+    const st = await api("/api/update/check", { method: "POST" });
+    renderUpdateBanner(st);
+    toast(st.update_available ? `Update available: ${st.latest_version}` : (st.configured ? `Up to date (${st.current_version})` : "GitHub repo not configured yet"));
+  } catch (e) { toast(`Update check failed: ${e.message}`); }
+});
+
+document.getElementById("btn-trigger-update").addEventListener("click", () => {
+  document.getElementById("modal-target-ver").textContent = state.updateStatus?.latest_version || "";
+  document.getElementById("update-modal").classList.remove("hidden");
+});
+document.getElementById("modal-cancel").addEventListener("click", () => document.getElementById("update-modal").classList.add("hidden"));
+document.getElementById("modal-confirm").addEventListener("click", async () => {
+  document.getElementById("update-modal").classList.add("hidden");
+  try {
+    const res = await api("/api/update/trigger", { method: "POST", body: JSON.stringify({ version: state.updateStatus?.latest_version || "" }) });
+    renderUpdateBanner(res.status);
+    toast("Update queued for spendbox-updater.service");
+  } catch (e) { toast(`Update failed: ${e.message}`); }
+});
+
+document.getElementById("login-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const pw = document.getElementById("login-password").value;
+  const errEl = document.getElementById("login-error");
+  errEl.classList.add("hidden");
+  try {
+    await api("/api/auth/login", { method: "POST", body: JSON.stringify({ password: pw }) });
+    document.getElementById("login-password").value = "";
+    await bootstrap();
+  } catch (err) {
+    errEl.textContent = err.message;
+    errEl.classList.remove("hidden");
+  }
+});
+
+document.getElementById("btn-logout").addEventListener("click", async () => {
+  await api("/api/auth/logout", { method: "POST" });
+  location.reload();
+});
+
+bootstrap().catch((e) => toast(`Init error: ${e.message}`));
