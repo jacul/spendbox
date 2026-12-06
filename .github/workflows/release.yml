@@ -12,8 +12,8 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version: "1.24"
       - name: Install poppler-utils and test
@@ -29,17 +29,22 @@ jobs:
           mkdir -p dist
           for pair in "linux amd64" "darwin arm64"; do
             set -- $pair
-            GOOS=$1 GOARCH=$2 CGO_ENABLED=0 go build \
+            TARGET_OS="$1"
+            TARGET_ARCH="$2"
+            GOOS="$TARGET_OS" GOARCH="$TARGET_ARCH" CGO_ENABLED=0 go build \
               -trimpath \
               -ldflags "-s -w -X main.Version=${TAG}" \
               -o dist/spendbox ./cmd/spendbox
             mkdir -p dist/pkg/deploy
             cp dist/spendbox dist/pkg/spendbox
             cp deploy/*.service deploy/*.path deploy/*.timer deploy/*.sh dist/pkg/deploy/
-            tar -C dist/pkg -czf "dist/spendbox_${VER}_${GOOS}_${GOARCH}.tar.gz" spendbox deploy
+            tar -C dist/pkg -czf "dist/spendbox_${VER}_${TARGET_OS}_${TARGET_ARCH}.tar.gz" spendbox deploy
             rm -rf dist/pkg dist/spendbox
           done
           (cd dist && sha256sum spendbox_*.tar.gz > SHA256SUMS)
+          ls -lh dist/
+          test -f "dist/spendbox_${VER}_linux_amd64.tar.gz"
+          test -f "dist/spendbox_${VER}_darwin_arm64.tar.gz"
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
