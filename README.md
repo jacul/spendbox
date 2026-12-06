@@ -31,7 +31,7 @@ SpendBox is transport-agnostic—any tool syncing `Inbox/`, `NeedsReview/`, and 
 3. On your server, save the remote config to `/var/lib/spendbox/rclone.conf` (`chown spendbox:spendbox`, `chmod 600`—kept writable by `spendbox` so `rclone` can save refreshed OAuth tokens).
 4. Place an empty `.rclone-check` sentinel file in both the remote `Finance/` folder and `/data/finance/sync/`, run the one-time initial resync, then enable `spendbox-sync.timer`:
    ```bash
-   sudo -u spendbox rclone bisync gdrive: /data/finance/sync --config /var/lib/spendbox/rclone.conf --check-access --resync
+   sudo -u spendbox rclone bisync gdrive: /data/finance/sync --config /var/lib/spendbox/rclone.conf --check-access --check-filename .rclone-check --resync
    sudo systemctl enable --now spendbox-sync.timer
    ```
 

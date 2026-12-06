@@ -41,10 +41,8 @@ trap 'rm -f "$ERR_LOG"' EXIT
 if /usr/bin/rclone bisync "$REMOTE" "$SYNC_DIR" \
   --config "$RCLONE_CONF" \
   --check-access \
-  --max-delete 10 \
-  --conflict-resolve newer \
-  --backup-dir1 "${REMOTE}/.rclone-backup" \
-  --backup-dir2 "${DATA_DIR}/backups/sync-trash" 2>"$ERR_LOG"; then
+  --check-filename .rclone-check \
+  --max-delete 50 2>"$ERR_LOG"; then
   write_status "ok" "Sync completed cleanly"
 else
   ERR_MSG="$(tail -n 3 "$ERR_LOG" | tr '\n' ' ' | cut -c1-240)"
