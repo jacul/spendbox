@@ -404,6 +404,10 @@ func (s *Store) CreateBackup(reason string) (string, error) {
 			if err != nil {
 				return err
 			}
+			// Never archive active browser auth session tokens in backups.
+			if rel == filepath.Join("state", "sessions.json") {
+				return nil
+			}
 			hdr, err := tar.FileInfoHeader(info, "")
 			if err != nil {
 				return err

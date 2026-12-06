@@ -45,6 +45,25 @@ body {
   padding: 10px 20px;
   font-size: 0.9rem;
 }
+.update-banner.is-updating {
+  background: linear-gradient(90deg, #1e293b, #1d4ed8);
+  border-bottom-color: #3b82f6;
+}
+.update-banner.is-success {
+  background: rgba(16, 185, 129, 0.16);
+  border-bottom-color: rgba(16, 185, 129, 0.45);
+  color: #a7f3d0;
+}
+.update-banner.is-error {
+  background: rgba(244, 63, 94, 0.16);
+  border-bottom-color: rgba(244, 63, 94, 0.45);
+  color: #fecdd3;
+}
+.update-banner.is-success .muted,
+.update-banner.is-error .muted {
+  color: inherit;
+  opacity: 0.85;
+}
 .update-banner-inner {
   max-width: 1240px;
   margin: 0 auto;

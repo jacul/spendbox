@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"io/fs"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +17,7 @@ import (
 	"spendbox/internal/analytics"
 	"spendbox/internal/auth"
 	"spendbox/internal/categorizer"
+	"spendbox/internal/config"
 	"spendbox/internal/ingest"
 	"spendbox/internal/model"
 	"spendbox/internal/store"
@@ -33,8 +36,8 @@ type Options struct {
 }
 
 type session struct {
-	csrfToken string
-	expiresAt time.Time
+	CSRFToken string    `json:"csrf_token"`
+	ExpiresAt time.Time `json:"expires_at"`
 }
 
 // Server exposes the SpendBox Web UI and JSON API.
@@ -74,8 +77,69 @@ func New(version string, st *store.Store, cat *categorizer.Engine, ing *ingest.S
 		sessions:      make(map[string]session),
 		mux:           http.NewServeMux(),
 	}
+	s.loadSessions()
 	s.routes()
 	return s
+}
+
+func (s *Server) sessionPath() string {
+	if s.store == nil || s.store.DataDir() == "" {
+		return ""
+	}
+	return filepath.Join(s.store.DataDir(), "state", "sessions.json")
+}
+
+func (s *Server) loadSessions() {
+	if !s.authEnabled() {
+		return
+	}
+	p := s.sessionPath()
+	if p == "" {
+		return
+	}
+	if info, err := os.Lstat(p); err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return
+	}
+	var saved map[string]session
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		return
+	}
+	now := time.Now()
+	s.mu.Lock()
+	for k, v := range saved {
+		if k != "" && v.CSRFToken != "" && now.Before(v.ExpiresAt) {
+			s.sessions[k] = v
+		}
+	}
+	s.mu.Unlock()
+}
+
+func (s *Server) saveSessionsLocked() {
+	if !s.authEnabled() {
+		return
+	}
+	p := s.sessionPath()
+	if p == "" {
+		return
+	}
+	now := time.Now()
+	active := make(map[string]session, len(s.sessions))
+	for k, v := range s.sessions {
+		if now.Before(v.ExpiresAt) {
+			active[k] = v
+		} else {
+			delete(s.sessions, k)
+		}
+	}
+	raw, err := json.Marshal(active)
+	if err != nil {
+		return
+	}
+	_ = config.WriteFileAtomic(p, raw, 0o600)
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -119,7 +183,7 @@ func (s *Server) authEnabled() bool {
 
 func (s *Server) currentSession(r *http.Request) (string, session, bool) {
 	if !s.authEnabled() {
-		return "", session{csrfToken: s.anonCSRF}, true
+		return "", session{CSRFToken: s.anonCSRF}, true
 	}
 	c, err := r.Cookie(sessionCookieName)
 	if err != nil || c.Value == "" {
@@ -128,8 +192,11 @@ func (s *Server) currentSession(r *http.Request) (string, session, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	sess, ok := s.sessions[c.Value]
-	if !ok || time.Now().After(sess.expiresAt) {
-		delete(s.sessions, c.Value)
+	if !ok || time.Now().After(sess.ExpiresAt) {
+		if ok {
+			delete(s.sessions, c.Value)
+			s.saveSessionsLocked()
+		}
 		return "", session{}, false
 	}
 	return c.Value, sess, true
@@ -153,7 +220,7 @@ func (s *Server) withCSRF(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		got := r.Header.Get("X-SpendBox-CSRF")
-		if subtle.ConstantTimeCompare([]byte(got), []byte(sess.csrfToken)) != 1 {
+		if subtle.ConstantTimeCompare([]byte(got), []byte(sess.CSRFToken)) != 1 {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "invalid or missing CSRF token"})
 			return
 		}
@@ -221,7 +288,8 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	exp := time.Now().Add(7 * 24 * time.Hour)
 	s.mu.Lock()
 	s.failedLogins = 0
-	s.sessions[sid] = session{csrfToken: csrf, expiresAt: exp}
+	s.sessions[sid] = session{CSRFToken: csrf, ExpiresAt: exp}
+	s.saveSessionsLocked()
 	s.mu.Unlock()
 
 	http.SetCookie(w, &http.Cookie{
@@ -240,6 +308,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if sid, _, ok := s.currentSession(r); ok && sid != "" {
 		s.mu.Lock()
 		delete(s.sessions, sid)
+		s.saveSessionsLocked()
 		s.mu.Unlock()
 	}
 	http.SetCookie(w, &http.Cookie{
@@ -270,7 +339,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":      s.version,
 		"auth_enabled": s.authEnabled(),
-		"csrf_token":   sess.csrfToken,
+		"csrf_token":   sess.CSRFToken,
 		"accounts":     s.store.Accounts(),
 		"categories":   s.store.Categories(),
 		"needs_review": len(s.store.NeedsReview()),

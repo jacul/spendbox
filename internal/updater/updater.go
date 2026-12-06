@@ -316,6 +316,7 @@ func (m *Manager) ApplyUpdate(ctx context.Context, st *store.Store, targetVersio
 
 	// Restart systemd service and verify /healthz; rollback automatically if unhealthy.
 	if m.cfg.ServiceName != "" {
+		_ = m.writeOpState("applying", fmt.Sprintf("Restarting %s with %s...", m.cfg.ServiceName, targetVersion))
 		if err := exec.CommandContext(ctx, "systemctl", "restart", m.cfg.ServiceName).Run(); err != nil {
 			_ = m.Rollback(ctx)
 			_ = m.writeOpState("failed", "restart failed (rolled back): "+err.Error())

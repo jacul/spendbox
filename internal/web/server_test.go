@@ -1,9 +1,12 @@
 package web_test
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -186,6 +189,46 @@ func TestPasswordAuthInternalScanAndSymlinkBackupDefense(t *testing.T) {
 	srv.ServeHTTP(rec, bootReq)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 authenticated bootstrap, got %d", rec.Code)
+	}
+
+	// Session persists across server restart (e.g. during self-update) and is excluded from backups
+	srv2 := web.New("v0.1.2", st, categorizer.New(), ing, updater.New("v0.1.2", cfg.Update, cfg.DataDir), web.Options{
+		PasswordHash:  hash,
+		InternalToken: "internal-sync-secret",
+	})
+	statusReq := httptest.NewRequest(http.MethodGet, "/api/update/status", nil)
+	statusReq.AddCookie(cookies[0])
+	rec = httptest.NewRecorder()
+	srv2.ServeHTTP(rec, statusReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected session to survive restart, got %d", rec.Code)
+	}
+	if backupPath, err := st.CreateBackup("session-exclude-test"); err != nil {
+		t.Fatalf("backup failed: %v", err)
+	} else {
+		f, err := os.Open(backupPath)
+		if err != nil {
+			t.Fatalf("open backup: %v", err)
+		}
+		defer f.Close()
+		gr, err := gzip.NewReader(f)
+		if err != nil {
+			t.Fatalf("gzip reader: %v", err)
+		}
+		defer gr.Close()
+		tr := tar.NewReader(gr)
+		for {
+			hdr, err := tr.Next()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatalf("tar next: %v", err)
+			}
+			if filepath.Base(hdr.Name) == "sessions.json" {
+				t.Fatalf("backup archive must not contain %s", hdr.Name)
+			}
+		}
 	}
 
 	// Internal token unlocks POST /api/scan without browser session/CSRF

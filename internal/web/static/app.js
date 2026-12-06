@@ -7,8 +7,15 @@ const state = {
   period: "all",
   summary: null,
   updateStatus: null,
+  updatePollTimer: null,
+  updatePollTarget: "",
+  updatePollPrevVer: "",
+  updatePollStartedAt: 0,
+  justUpdated: false,
   txFilters: { category: "all", account: "all", q: "" },
 };
+
+const DISMISSED_UPDATE_KEY = "spendbox_dismissed_update_at";
 
 function fmtCents(cents, showPlus = false) {
   const neg = cents < 0;
@@ -55,27 +62,205 @@ function switchTab(tabName) {
   if (tabName === "rules") loadRules();
 }
 
+function isUpdateOpDismissed(at) {
+  if (!at) return false;
+  try { return localStorage.getItem(DISMISSED_UPDATE_KEY) === at; } catch { return false; }
+}
+
+function dismissUpdateOp(at) {
+  if (!at) return;
+  try { localStorage.setItem(DISMISSED_UPDATE_KEY, at); } catch {}
+}
+
+function clearDismissedUpdateOp() {
+  try { localStorage.removeItem(DISMISSED_UPDATE_KEY); } catch {}
+}
+
+function stopUpdatePolling() {
+  if (state.updatePollTimer) {
+    clearInterval(state.updatePollTimer);
+    state.updatePollTimer = null;
+  }
+}
+
+function startUpdatePolling(prevVersion, targetVersion) {
+  if (state.updatePollTimer) return;
+  state.updatePollPrevVer = prevVersion || state.version || "";
+  state.updatePollTarget = targetVersion || "";
+  state.updatePollStartedAt = Date.now();
+
+  const pollOnce = async () => {
+    if (Date.now() - state.updatePollStartedAt > 90000) {
+      stopUpdatePolling();
+      const base = Object.assign({}, state.updateStatus || {}, {
+        current_version: state.version,
+        last_op_state: "failed",
+        last_op_message: "Timed out waiting for update — check journalctl -u spendbox-updater.service",
+        last_op_at: new Date().toISOString(),
+      });
+      renderUpdateBanner(base);
+      toast("Update status check timed out");
+      return;
+    }
+
+    try {
+      const resp = await fetch("/api/update/status", { cache: "no-store" });
+      if (resp.status === 401) {
+        // Fallback when upgrading across a non-persisted session restart: check unauthenticated /healthz.
+        const hResp = await fetch("/healthz", { cache: "no-store" });
+        if (hResp.ok) {
+          const h = await hResp.json().catch(() => ({}));
+          if (h.version && state.updatePollPrevVer && h.version !== state.updatePollPrevVer) {
+            stopUpdatePolling();
+            state.version = h.version;
+            state.justUpdated = true;
+            document.getElementById("version-tag").textContent = h.version;
+            clearDismissedUpdateOp();
+            renderUpdateBanner({
+              current_version: h.version,
+              update_available: false,
+              last_op_state: "succeeded",
+              last_op_message: `Updated to ${h.version} (reload and sign in to continue)`,
+              last_op_at: new Date().toISOString(),
+            });
+            toast(`Updated to ${h.version}!`);
+          }
+        }
+        return;
+      }
+      if (!resp.ok) {
+        document.getElementById("update-op-msg").textContent = " · Restarting SpendBox service…";
+        return;
+      }
+      const st = await resp.json();
+      if (st.current_version && st.current_version !== state.version) {
+        state.version = st.current_version;
+        document.getElementById("version-tag").textContent = st.current_version;
+      }
+      if (st.last_op_state === "succeeded") {
+        stopUpdatePolling();
+        state.justUpdated = true;
+        clearDismissedUpdateOp();
+        renderUpdateBanner(st);
+        toast(`Updated to ${st.current_version}!`);
+        return;
+      }
+      if (st.last_op_state === "failed") {
+        stopUpdatePolling();
+        clearDismissedUpdateOp();
+        renderUpdateBanner(st);
+        toast(`Update failed: ${st.last_op_message || "check logs"}`);
+        return;
+      }
+      if (state.updatePollTarget && st.current_version === state.updatePollTarget &&
+          st.last_op_state !== "queued" && st.last_op_state !== "applying") {
+        stopUpdatePolling();
+        state.justUpdated = true;
+        clearDismissedUpdateOp();
+        renderUpdateBanner(Object.assign({}, st, {
+          last_op_state: "succeeded",
+          last_op_message: st.last_op_message || `Updated to ${st.current_version}`,
+          last_op_at: st.last_op_at || new Date().toISOString(),
+        }));
+        toast(`Updated to ${st.current_version}!`);
+        return;
+      }
+      renderUpdateBanner(st);
+    } catch {
+      document.getElementById("update-op-msg").textContent = " · Restarting SpendBox service…";
+    }
+  };
+
+  state.updatePollTimer = setInterval(pollOnce, 1500);
+}
+
 function renderUpdateBanner(u) {
   state.updateStatus = u;
   const banner = document.getElementById("update-banner");
-  if (!u || (!u.update_available && !u.last_op_state)) {
+  const titleEl = document.getElementById("update-banner-title");
+  const verEl = document.getElementById("update-ver-label");
+  const msgEl = document.getElementById("update-op-msg");
+  const link = document.getElementById("update-release-link");
+  const btnTrigger = document.getElementById("btn-trigger-update");
+  const btnReload = document.getElementById("btn-reload-ui");
+  const btnDismiss = document.getElementById("btn-dismiss-update");
+
+  banner.classList.remove("is-updating", "is-success", "is-error");
+
+  if (!u) {
     banner.classList.add("hidden");
     return;
   }
-  if (u.update_available || u.last_op_state === "queued" || u.last_op_state === "applying") {
+
+  const op = u.last_op_state || "";
+  const opAt = u.last_op_at || "";
+  const dismissed = isUpdateOpDismissed(opAt);
+  const recentSuccess = op === "succeeded" && (state.justUpdated || (opAt && (Date.now() - new Date(opAt).getTime()) < 24 * 60 * 60 * 1000));
+
+  if (op === "queued" || op === "applying") {
     banner.classList.remove("hidden");
-    document.getElementById("update-ver-label").textContent = u.latest_version ? `${u.current_version} → ${u.latest_version}` : u.current_version;
-    document.getElementById("update-op-msg").textContent = u.last_op_message ? ` · ${u.last_op_message}` : "";
-    const link = document.getElementById("update-release-link");
-    if (u.release_url) {
-      link.href = u.release_url;
-      link.classList.remove("hidden");
-    } else {
-      link.classList.add("hidden");
-    }
-  } else {
-    banner.classList.add("hidden");
+    banner.classList.add("is-updating");
+    titleEl.textContent = "Updating SpendBox:";
+    const target = u.latest_version || state.updatePollTarget;
+    verEl.textContent = target && target !== u.current_version ? `${u.current_version} → ${target}` : u.current_version;
+    msgEl.textContent = u.last_op_message ? ` · ${u.last_op_message}` : " · In progress…";
+    btnTrigger.classList.remove("hidden");
+    btnTrigger.disabled = true;
+    btnTrigger.textContent = "Updating…";
+    btnReload.classList.add("hidden");
+    btnDismiss.classList.add("hidden");
+    link.classList.toggle("hidden", !u.release_url);
+    if (u.release_url) link.href = u.release_url;
+    startUpdatePolling(u.current_version, target);
+    return;
   }
+
+  if (op === "failed" && !dismissed) {
+    banner.classList.remove("hidden");
+    banner.classList.add("is-error");
+    titleEl.textContent = "Update failed:";
+    verEl.textContent = u.latest_version && u.update_available ? `${u.current_version} → ${u.latest_version}` : u.current_version;
+    msgEl.textContent = u.last_op_message ? ` · ${u.last_op_message}` : " · Inspect journalctl -u spendbox-updater.service";
+    btnTrigger.classList.toggle("hidden", !u.update_available);
+    btnTrigger.disabled = false;
+    btnTrigger.textContent = "Retry Update";
+    btnReload.classList.add("hidden");
+    btnDismiss.classList.remove("hidden");
+    link.classList.toggle("hidden", !u.release_url);
+    if (u.release_url) link.href = u.release_url;
+    return;
+  }
+
+  if (u.update_available) {
+    banner.classList.remove("hidden");
+    titleEl.textContent = "Update available:";
+    verEl.textContent = u.latest_version ? `${u.current_version} → ${u.latest_version}` : u.current_version;
+    msgEl.textContent = "";
+    btnTrigger.classList.remove("hidden");
+    btnTrigger.disabled = false;
+    btnTrigger.textContent = "Update Now";
+    btnReload.classList.add("hidden");
+    btnDismiss.classList.add("hidden");
+    link.classList.toggle("hidden", !u.release_url);
+    if (u.release_url) link.href = u.release_url;
+    return;
+  }
+
+  if (recentSuccess && !dismissed) {
+    banner.classList.remove("hidden");
+    banner.classList.add("is-success");
+    titleEl.textContent = "Update succeeded:";
+    verEl.textContent = `Now running ${u.current_version}`;
+    msgEl.textContent = u.last_op_message ? ` · ${u.last_op_message}` : "";
+    btnTrigger.classList.add("hidden");
+    btnReload.classList.toggle("hidden", !state.justUpdated);
+    btnDismiss.classList.remove("hidden");
+    link.classList.toggle("hidden", !u.release_url);
+    if (u.release_url) link.href = u.release_url;
+    return;
+  }
+
+  banner.classList.add("hidden");
 }
 
 function renderSyncBanner(sync) {
@@ -471,11 +656,22 @@ document.getElementById("btn-trigger-update").addEventListener("click", () => {
 document.getElementById("modal-cancel").addEventListener("click", () => document.getElementById("update-modal").classList.add("hidden"));
 document.getElementById("modal-confirm").addEventListener("click", async () => {
   document.getElementById("update-modal").classList.add("hidden");
+  const prevVersion = state.version;
+  const targetVersion = state.updateStatus?.latest_version || "";
   try {
-    const res = await api("/api/update/trigger", { method: "POST", body: JSON.stringify({ version: state.updateStatus?.latest_version || "" }) });
+    clearDismissedUpdateOp();
+    const res = await api("/api/update/trigger", { method: "POST", body: JSON.stringify({ version: targetVersion }) });
     renderUpdateBanner(res.status);
-    toast("Update queued for spendbox-updater.service");
+    startUpdatePolling(prevVersion, targetVersion);
+    toast(`Updating to ${targetVersion || "latest"}…`);
   } catch (e) { toast(`Update failed: ${e.message}`); }
+});
+
+document.getElementById("btn-reload-ui").addEventListener("click", () => location.reload());
+document.getElementById("btn-dismiss-update").addEventListener("click", () => {
+  dismissUpdateOp(state.updateStatus?.last_op_at || "");
+  state.justUpdated = false;
+  renderUpdateBanner(state.updateStatus);
 });
 
 document.getElementById("login-form").addEventListener("submit", async (e) => {
