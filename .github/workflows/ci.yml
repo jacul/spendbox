@@ -10,10 +10,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Privacy guard (reject committed PDFs)
+      - name: Privacy guard (reject committed PDFs, weights, and datasets)
         run: |
-          if git ls-files '*.pdf' '*.PDF' | grep -q .; then
-            echo "ERROR: PDF files must never be committed to the repository" >&2
+          if git ls-files '*.pdf' '*.PDF' '*.gguf' '*.safetensors' '*.jsonl' | grep -q .; then
+            echo "ERROR: PDFs, model weights, or JSONL training datasets must never be committed" >&2
             exit 1
           fi
       - uses: actions/setup-go@v7

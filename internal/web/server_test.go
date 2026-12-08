@@ -109,6 +109,85 @@ func TestWebAPICSRFLabelAndUpdateQueue(t *testing.T) {
 		t.Fatalf("expected 0 uncategorized and 4200 cents spend, got %+v", sum)
 	}
 
+	// 3b. Create a new category on the fly and relabel a transaction into it
+	catReq := httptest.NewRequest(http.MethodPost, "/api/categories", bytes.NewBufferString(`{"name":"Specialty Coffee","kind":"expense","color":"#8b5cf6"}`))
+	catReq.Header.Set("X-SpendBox-CSRF", boot.CSRFToken)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, catReq)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create category failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var catResp struct {
+		Category model.Category `json:"category"`
+	}
+	_ = json.NewDecoder(rec.Body).Decode(&catResp)
+	if catResp.Category.ID != "specialty-coffee" {
+		t.Fatalf("expected slug specialty-coffee, got %+v", catResp.Category)
+	}
+	// Duplicate category must return 409 Conflict
+	dupReq := httptest.NewRequest(http.MethodPost, "/api/categories", bytes.NewBufferString(`{"name":"specialty coffee"}`))
+	dupReq.Header.Set("X-SpendBox-CSRF", boot.CSRFToken)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, dupReq)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for duplicate category, got %d", rec.Code)
+	}
+	// Invalid CSS/attribute injection color must return 400
+	badColorReq := httptest.NewRequest(http.MethodPost, "/api/categories", bytes.NewBufferString(`{"name":"Evil","color":"red;width:999px"}`))
+	badColorReq.Header.Set("X-SpendBox-CSRF", boot.CSRFToken)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, badColorReq)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid color, got %d", rec.Code)
+	}
+	// Relabel tx into the newly created category
+	relabelBody, _ := json.Marshal(map[string]any{
+		"transaction_id": txs[0].ID,
+		"category_id":    catResp.Category.ID,
+		"save_rule":      false,
+	})
+	relabelReq := httptest.NewRequest(http.MethodPost, "/api/label", bytes.NewReader(relabelBody))
+	relabelReq.Header.Set("X-SpendBox-CSRF", boot.CSRFToken)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, relabelReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("relabel to new category failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 3d. Reject overly broad "CHECK" rule pattern (400), verify ClearLLMRules, and verify external transfer analytics
+	broadRuleReq := httptest.NewRequest(http.MethodPost, "/api/rules", bytes.NewBufferString(`{"pattern":"CHECK","category_id":"housing"}`))
+	broadRuleReq.Header.Set("X-SpendBox-CSRF", boot.CSRFToken)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, broadRuleReq)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for overly broad CHECK rule, got %d %s", rec.Code, rec.Body.String())
+	}
+	if err := st.AddRule(model.Rule{Pattern: "LOCAL CORNER BAKERY", CategoryID: "dining", Source: "llm"}); err != nil {
+		t.Fatalf("add llm rule: %v", err)
+	}
+	if cleared, err := st.ClearLLMRules(); err != nil || cleared != 1 {
+		t.Fatalf("expected ClearLLMRules to remove 1 llm rule, got %d err=%v", cleared, err)
+	}
+	// Label the transaction as an unpaired external transfer and verify /api/summary surfaces it
+	xferLabelReq := httptest.NewRequest(http.MethodPost, "/api/label", bytes.NewBufferString(
+		`{"transaction_id":"`+txs[0].ID+`","category_id":"transfer","save_rule":false}`))
+	xferLabelReq.Header.Set("X-SpendBox-CSRF", boot.CSRFToken)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, xferLabelReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("label transfer failed: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/summary", nil))
+	var sumAfter struct {
+		ExternalTransfersOutCents int64 `json:"external_transfers_out_cents"`
+		NetExternalTransfersCents int64 `json:"net_external_transfers_cents"`
+	}
+	_ = json.NewDecoder(rec.Body).Decode(&sumAfter)
+	if sumAfter.ExternalTransfersOutCents != -txs[0].AmountCents || sumAfter.NetExternalTransfersCents != txs[0].AmountCents {
+		t.Fatalf("expected unpaired transfer to report extOut=%d netExt=%d, got %+v", -txs[0].AmountCents, txs[0].AmountCents, sumAfter)
+	}
+
 	// 4. Update trigger rejects non-semver tags, rejects downgrades, and queues newer semver tags
 	badReq := httptest.NewRequest(http.MethodPost, "/api/update/trigger", bytes.NewBufferString(`{"version":"../../evil"}`))
 	badReq.Header.Set("X-SpendBox-CSRF", boot.CSRFToken)

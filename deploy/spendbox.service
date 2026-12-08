@@ -11,6 +11,7 @@ EnvironmentFile=-/etc/spendbox/env
 ExecStart=/usr/local/bin/spendbox serve -config /etc/spendbox/config.yaml -data /data/finance
 Restart=on-failure
 RestartSec=3
+UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict

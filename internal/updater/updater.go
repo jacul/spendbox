@@ -36,7 +36,7 @@ type Status struct {
 	ReleaseNotes    string    `json:"release_notes,omitempty"`
 	Configured      bool      `json:"configured"`
 	CheckedAt       time.Time `json:"checked_at,omitempty"`
-	LastOpState     string    `json:"last_op_state,omitempty"`   // "", "queued", "applying", "succeeded", "failed"
+	LastOpState     string    `json:"last_op_state,omitempty"` // "", "queued", "applying", "succeeded", "failed"
 	LastOpMessage   string    `json:"last_op_message,omitempty"`
 	LastOpAt        time.Time `json:"last_op_at,omitempty"`
 }
@@ -49,12 +49,19 @@ type Request struct {
 }
 
 // Manager checks GitHub Releases (read-only) and coordinates human-triggered updates.
+//
+// Privilege separation: `apply-update` runs as root, but DataDir is owned by the unprivileged service
+// user. Root never opens, creates, or chowns paths inside DataDir (an attacker running as that user
+// could plant symlinks there). Instead every DataDir operation (status file, update request, pre-update
+// backup) is delegated to `spendbox internal-update-op` re-executed with the DataDir owner's uid/gid.
 type Manager struct {
 	mu             sync.RWMutex
 	currentVersion string
 	cfg            config.UpdateConfig
 	dataDir        string
+	maxBackups     int
 	httpClient     *http.Client
+	downloadClient *http.Client
 	status         Status
 }
 
@@ -64,14 +71,71 @@ func New(currentVersion string, cfg config.UpdateConfig, dataDir string) *Manage
 		currentVersion: currentVersion,
 		cfg:            cfg,
 		dataDir:        dataDir,
+		maxBackups:     10,
 		httpClient:     &http.Client{Timeout: 20 * time.Second},
+		downloadClient: &http.Client{Timeout: 10 * time.Minute},
 		status: Status{
 			CurrentVersion: currentVersion,
 			Configured:     strings.TrimSpace(cfg.GitHubRepo) != "",
 		},
 	}
-	m.loadLastOp()
+	if os.Geteuid() != 0 {
+		m.loadLastOp()
+	}
 	return m
+}
+
+// SetMaxBackups sets how many rolling backups the pre-update snapshot keeps.
+func (m *Manager) SetMaxBackups(n int) {
+	if n > 0 {
+		m.maxBackups = n
+	}
+}
+
+// ownerCredential returns the DataDir owner's credentials when running as root and DataDir is owned by
+// another user (the normal production layout). It returns nil when no privilege drop is needed.
+func (m *Manager) ownerCredential() (*syscall.Credential, error) {
+	if os.Geteuid() != 0 {
+		return nil, nil
+	}
+	info, err := os.Lstat(m.dataDir)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return nil, fmt.Errorf("data dir %s must be a real directory", m.dataDir)
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st.Uid == 0 {
+		return nil, nil
+	}
+	return &syscall.Credential{Uid: st.Uid, Gid: st.Gid, Groups: []uint32{}}, nil
+}
+
+// runAsOwner re-executes this binary as `internal-update-op <args>` with the DataDir owner's credentials.
+func (m *Manager) runAsOwner(cred *syscall.Credential, args ...string) (string, error) {
+	exe := "/proc/self/exe" // still valid after the binary on disk has been replaced
+	if _, err := os.Stat(exe); err != nil {
+		if exe, err = os.Executable(); err != nil {
+			return "", err
+		}
+	}
+	full := append([]string{"internal-update-op", "-data", m.dataDir, "-max-backups", strconv.Itoa(m.maxBackups)}, args...)
+	cmd := exec.Command(exe, full...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: cred}
+	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
+	cmd.Dir = "/"
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if len(msg) > 300 {
+			msg = msg[len(msg)-300:]
+		}
+		return "", fmt.Errorf("internal-update-op %s: %w: %s", args[0], err, msg)
+	}
+	return strings.TrimSpace(string(out)), nil
 }
 
 // Status returns the current cached update status (reading latest op state from disk).
@@ -151,34 +215,76 @@ func (m *Manager) QueueUpdate(targetVersion string) error {
 	if err := m.writeOpState("queued", fmt.Sprintf("Update to %s requested; waiting for spendbox-updater.service", targetVersion)); err != nil {
 		return err
 	}
-	return config.WriteFileAtomic(m.requestPath(), raw, 0o644)
+	return config.WriteFileAtomic(m.requestPath(), raw, 0o600)
 }
 
 // ApplyQueuedRequest reads state/update-request.json and runs ApplyUpdate (invoked by root systemd unit).
-func (m *Manager) ApplyQueuedRequest(ctx context.Context, st *store.Store) error {
-	// Refuse symlinks on the request file before reading as root.
-	if info, err := os.Lstat(m.requestPath()); err != nil {
-		return fmt.Errorf("stat update request: %w", err)
-	} else if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return fmt.Errorf("refusing non-regular update request file")
-	}
-	raw, err := os.ReadFile(m.requestPath())
+func (m *Manager) ApplyQueuedRequest(ctx context.Context) error {
+	cred, err := m.ownerCredential()
 	if err != nil {
-		return fmt.Errorf("read update request: %w", err)
+		return err
+	}
+	var target string
+	if cred != nil {
+		target, err = m.runAsOwner(cred, "take-request")
+	} else {
+		target, err = m.TakeRequestLocal()
+	}
+	if err != nil {
+		return err
+	}
+	if !semverRe.MatchString(target) {
+		return fmt.Errorf("invalid target version in update request")
+	}
+	return m.ApplyUpdate(ctx, target, false)
+}
+
+// TakeRequestLocal reads and always removes state/update-request.json, returning the target version.
+// Must run as the DataDir owner (never root).
+func (m *Manager) TakeRequestLocal() (string, error) {
+	p := m.requestPath()
+	defer os.Remove(p) // always consume, even if invalid, so the .path unit does not retrigger forever
+	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return "", fmt.Errorf("open update request: %w", err)
+	}
+	defer f.Close()
+	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+		return "", fmt.Errorf("refusing non-regular update request file")
 	}
 	var req Request
-	if err := json.Unmarshal(raw, &req); err != nil {
-		_ = os.Remove(m.requestPath())
-		return fmt.Errorf("invalid update request JSON: %w", err)
+	if err := json.NewDecoder(io.LimitReader(f, 4096)).Decode(&req); err != nil {
+		return "", fmt.Errorf("invalid update request JSON: %w", err)
 	}
-	_ = os.Remove(m.requestPath())
-	return m.ApplyUpdate(ctx, st, req.TargetVersion, false)
+	return req.TargetVersion, nil
+}
+
+// BackupLocal creates the pre-update snapshot as the current (DataDir owner) user.
+func (m *Manager) BackupLocal(reason string) error {
+	st, err := store.Open(m.dataDir, m.maxBackups)
+	if err != nil {
+		return err
+	}
+	_, err = st.CreateBackup(reason)
+	return err
+}
+
+func (m *Manager) backup(reason string) error {
+	cred, err := m.ownerCredential()
+	if err != nil {
+		return err
+	}
+	if cred != nil {
+		_, err = m.runAsOwner(cred, "backup", reason)
+		return err
+	}
+	return m.BackupLocal(reason)
 }
 
 // ApplyUpdate downloads a specific release tag (or latest if empty) from the configured GitHub repo,
 // verifies SHA256SUMS, backs up /data/finance, swaps the binary atomically, restarts systemd, and
 // rolls back automatically if /healthz fails. Set allowDowngrade=true only via explicit CLI flag.
-func (m *Manager) ApplyUpdate(ctx context.Context, st *store.Store, targetVersion string, allowDowngrade bool) error {
+func (m *Manager) ApplyUpdate(ctx context.Context, targetVersion string, allowDowngrade bool) error {
 	if strings.TrimSpace(m.cfg.GitHubRepo) == "" {
 		return fmt.Errorf("github_repo is not configured")
 	}
@@ -280,12 +386,10 @@ func (m *Manager) ApplyUpdate(ctx context.Context, st *store.Store, targetVersio
 		return err
 	}
 
-	// Pre-update backup snapshot of /data/finance.
-	if st != nil {
-		if _, err := st.CreateBackup("pre-update-" + targetVersion); err != nil {
-			_ = m.writeOpState("failed", "pre-update backup failed: "+err.Error())
-			return err
-		}
+	// Pre-update backup snapshot of /data/finance (created as the DataDir owner, never as root).
+	if err := m.backup("pre-update-" + targetVersion); err != nil {
+		_ = m.writeOpState("failed", "pre-update backup failed: "+err.Error())
+		return err
 	}
 
 	// Swap binary atomically, preserving .prev for rollback.
@@ -322,7 +426,7 @@ func (m *Manager) ApplyUpdate(ctx context.Context, st *store.Store, targetVersio
 			_ = m.writeOpState("failed", "restart failed (rolled back): "+err.Error())
 			return err
 		}
-		if err := m.waitHealth(ctx, 10*time.Second); err != nil {
+		if err := m.waitHealth(ctx, 10*time.Second, targetVersion); err != nil {
 			_ = m.Rollback(ctx)
 			_ = m.writeOpState("failed", "healthcheck failed (rolled back): "+err.Error())
 			return err
@@ -352,7 +456,7 @@ func (m *Manager) Rollback(ctx context.Context) error {
 	return nil
 }
 
-func (m *Manager) waitHealth(ctx context.Context, timeout time.Duration) error {
+func (m *Manager) waitHealth(ctx context.Context, timeout time.Duration, wantVersion string) error {
 	if m.cfg.HealthURL == "" {
 		return nil
 	}
@@ -361,14 +465,19 @@ func (m *Manager) waitHealth(ctx context.Context, timeout time.Duration) error {
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, m.cfg.HealthURL, nil)
 		resp, err := m.httpClient.Do(req)
 		if err == nil {
+			var body struct {
+				Version string `json:"version"`
+			}
+			decErr := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&body)
 			resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
+			// Healthy only once the *new* version answers (not the old process still shutting down).
+			if resp.StatusCode == http.StatusOK && decErr == nil && (wantVersion == "" || body.Version == wantVersion) {
 				return nil
 			}
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
-	return fmt.Errorf("healthcheck %s did not return 200 within %s", m.cfg.HealthURL, timeout)
+	return fmt.Errorf("healthcheck %s did not report %s within %s", m.cfg.HealthURL, wantVersion, timeout)
 }
 
 func (m *Manager) downloadAsset(ctx context.Context, url, dst string) error {
@@ -381,7 +490,7 @@ func (m *Manager) downloadAsset(ctx context.Context, url, dst string) error {
 	if tok := m.token(); tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
-	resp, err := m.httpClient.Do(req)
+	resp, err := m.downloadClient.Do(req)
 	if err != nil {
 		return err
 	}
@@ -389,12 +498,12 @@ func (m *Manager) downloadAsset(ctx context.Context, url, dst string) error {
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("download %s: HTTP %d", dst, resp.StatusCode)
 	}
-	f, err := os.Create(dst)
+	f, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	_, err = io.Copy(f, resp.Body)
+	_, err = io.Copy(f, io.LimitReader(resp.Body, 200<<20))
 	return err
 }
 
@@ -500,6 +609,19 @@ func (m *Manager) statusPath() string {
 }
 
 func (m *Manager) writeOpState(state, msg string) error {
+	cred, err := m.ownerCredential()
+	if err != nil {
+		return err
+	}
+	if cred != nil {
+		_, err = m.runAsOwner(cred, "status", state, msg)
+		return err
+	}
+	return m.WriteOpStateLocal(state, msg)
+}
+
+// WriteOpStateLocal writes state/update-status.json as the current (DataDir owner) user.
+func (m *Manager) WriteOpStateLocal(state, msg string) error {
 	payload := struct {
 		State   string    `json:"state"`
 		Message string    `json:"message"`
@@ -513,16 +635,7 @@ func (m *Manager) writeOpState(state, msg string) error {
 	if err != nil {
 		return err
 	}
-	if err := config.WriteFileAtomic(m.statusPath(), raw, 0o644); err != nil {
-		return err
-	}
-	// Preserve DataDir ownership when root updater writes status into state/.
-	if di, err := os.Stat(m.dataDir); err == nil {
-		if st, ok := di.Sys().(*syscall.Stat_t); ok && os.Geteuid() == 0 {
-			_ = os.Chown(m.statusPath(), int(st.Uid), int(st.Gid))
-		}
-	}
-	return nil
+	return config.WriteFileAtomic(m.statusPath(), raw, 0o600)
 }
 
 func (m *Manager) loadLastOp() {

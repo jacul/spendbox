@@ -16,6 +16,73 @@ const state = {
 };
 
 const DISMISSED_UPDATE_KEY = "spendbox_dismissed_update_at";
+const NEW_CAT_VALUE = "__new__";
+const CAT_PALETTE = [
+  "#3b82f6", "#a855f7", "#14b8a6", "#f43f5e", "#eab308", "#06b6d4",
+  "#ec4899", "#84cc16", "#f97316", "#6366f1", "#10b981", "#64748b",
+];
+let catModalCallbacks = null;
+
+function safeColor(c) {
+  return /^#[0-9a-fA-F]{6}$/.test(c || "") ? c : "#6366f1";
+}
+
+function nextUnusedColor() {
+  const used = new Set(state.categories.map((c) => (c.color || "").toLowerCase()));
+  return CAT_PALETTE.find((c) => !used.has(c)) || CAT_PALETTE[state.categories.length % CAT_PALETTE.length];
+}
+
+function buildCategoryOptions({ includeUncat = false, includeKind = false, includeNew = true } = {}) {
+  let html = includeUncat ? `<option value="">— Uncategorized —</option>` : "";
+  html += state.categories.map((c) => {
+    const label = includeKind ? `${esc(c.name)} (${esc(c.kind)})` : esc(c.name);
+    return `<option value="${esc(c.id)}">${label}</option>`;
+  }).join("");
+  if (includeNew) {
+    html += `<option value="${NEW_CAT_VALUE}">+ New Category…</option>`;
+  }
+  return html;
+}
+
+function refreshAllCategorySelects() {
+  populateSelects();
+  document.querySelectorAll(".q-cat").forEach((sel) => {
+    const cur = sel.value === NEW_CAT_VALUE ? (sel.dataset.prev || "") : sel.value;
+    sel.innerHTML = buildCategoryOptions();
+    if (cur && catById(cur)) sel.value = cur;
+    sel.dataset.prev = sel.value;
+  });
+  document.querySelectorAll(".tx-inline-cat").forEach((sel) => {
+    const cur = sel.value === NEW_CAT_VALUE ? (sel.dataset.prev || "") : sel.value;
+    sel.innerHTML = buildCategoryOptions({ includeUncat: true });
+    sel.value = cur && catById(cur) ? cur : "";
+    sel.dataset.prev = sel.value;
+  });
+}
+
+function openNewCategoryModal({ defaultKind = "expense", onCreated = null, onCancel = null } = {}) {
+  catModalCallbacks = { onCreated, onCancel };
+  const modal = document.getElementById("category-modal");
+  const nameInput = document.getElementById("cat-name-input");
+  const kindInput = document.getElementById("cat-kind-input");
+  const colorInput = document.getElementById("cat-color-input");
+  const errEl = document.getElementById("cat-form-error");
+  nameInput.value = "";
+  kindInput.value = ["expense", "income", "transfer"].includes(defaultKind) ? defaultKind : "expense";
+  colorInput.value = nextUnusedColor();
+  errEl.classList.add("hidden");
+  modal.classList.remove("hidden");
+  setTimeout(() => nameInput.focus(), 0);
+}
+
+function closeNewCategoryModal(cancelled = false) {
+  const modal = document.getElementById("category-modal");
+  if (modal.classList.contains("hidden")) return;
+  modal.classList.add("hidden");
+  const cb = catModalCallbacks;
+  catModalCallbacks = null;
+  if (cancelled && cb?.onCancel) cb.onCancel();
+}
 
 function fmtCents(cents, showPlus = false) {
   const neg = cents < 0;
@@ -272,8 +339,9 @@ function renderSyncBanner(sync) {
   }
   const updated = sync.updated_at ? new Date(sync.updated_at) : null;
   const stale = updated && (Date.now() - updated.getTime()) > 24 * 60 * 60 * 1000;
-  if (sync.state === "failed") {
-    msg.textContent = `${sync.message || "Last rclone sync failed"} (${updated ? updated.toLocaleString() : "unknown time"})`;
+  if (sync.state === "failed" || sync.state === "warning") {
+    const fallback = sync.state === "failed" ? "Last sync failed" : "Last sync completed with warnings";
+    msg.textContent = `${sync.message || fallback} (${updated ? updated.toLocaleString() : "unknown time"})`;
     banner.classList.remove("hidden");
   } else if (stale) {
     msg.textContent = `Last sync was over 24 hours ago (${updated.toLocaleString()})`;
@@ -316,15 +384,28 @@ async function bootstrap() {
 
 function populateSelects() {
   const catFilter = document.getElementById("tx-cat-filter");
+  const prevFilter = catFilter.value || state.txFilters.category || "all";
   catFilter.innerHTML = `<option value="all">All Categories</option><option value="uncategorized">Uncategorized</option>` +
     state.categories.map((c) => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join("");
+  if (prevFilter === "all" || prevFilter === "uncategorized" || catById(prevFilter)) {
+    catFilter.value = prevFilter;
+  }
 
   const acctFilter = document.getElementById("tx-acct-filter");
+  const prevAcct = acctFilter.value || state.txFilters.account || "all";
   acctFilter.innerHTML = `<option value="all">All Accounts</option>` +
     state.accounts.map((a) => `<option value="${esc(a.slug)}">${esc(a.name)}</option>`).join("");
+  if (prevAcct === "all" || state.accounts.some((a) => a.slug === prevAcct)) {
+    acctFilter.value = prevAcct;
+  }
 
   const ruleCat = document.getElementById("rule-category");
-  ruleCat.innerHTML = state.categories.map((c) => `<option value="${esc(c.id)}">${esc(c.name)} (${esc(c.kind)})</option>`).join("");
+  const prevRuleCat = ruleCat.value && ruleCat.value !== NEW_CAT_VALUE ? ruleCat.value : "";
+  ruleCat.innerHTML = buildCategoryOptions({ includeKind: true });
+  if (prevRuleCat && catById(prevRuleCat)) {
+    ruleCat.value = prevRuleCat;
+  }
+  ruleCat.dataset.prev = ruleCat.value;
 }
 
 async function loadSummary() {
@@ -349,6 +430,15 @@ async function loadSummary() {
   savEl.textContent = fmtCents(s.net_savings_cents, true);
   savEl.className = "kpi-value " + (s.net_savings_cents >= 0 ? "positive" : "warn");
   document.getElementById("kpi-savings-rate").textContent = `${s.savings_rate_pct.toFixed(1)}% savings rate`;
+  const netExt = s.net_external_transfers_cents || 0;
+  const extIn = s.external_transfers_in_cents || 0;
+  const extOut = s.external_transfers_out_cents || 0;
+  const extEl = document.getElementById("kpi-ext-transfers");
+  extEl.textContent = fmtCents(netExt, netExt !== 0);
+  extEl.className = "kpi-value" + (netExt > 0 ? " positive" : "");
+  document.getElementById("kpi-ext-transfers-sub").textContent = (extIn || extOut)
+    ? `${fmtCents(extIn, true)} in · -${fmtCents(extOut)} out`
+    : "No unpaired transfers";
   document.getElementById("kpi-period-label").textContent = s.selected_period === "all" ? `All (${s.statement_count} statements)` : s.selected_period;
   document.getElementById("kpi-tx-count").textContent = `${s.transaction_count} transactions`;
   document.getElementById("kpi-uncat").textContent = s.uncategorized_count;
@@ -393,8 +483,11 @@ function renderTrendChart(periods) {
     const spdH = (Math.max(0, p.net_spend_cents) / maxVal) * chartH;
     const selected = state.period === p.period;
     const spendColor = selected ? "#818cf8" : "#6366f1";
+    const extLine = (p.external_transfers_in_cents || p.external_transfers_out_cents)
+      ? `&#10;Ext Transfers: ${fmtCents(p.net_external_transfers_cents || 0, true)} (+${fmtCents(p.external_transfers_in_cents || 0)} in / -${fmtCents(p.external_transfers_out_cents || 0)} out)`
+      : "";
     bars += `<g class="bar-group" data-period="${esc(p.period)}">
-      <title>${esc(p.period)}&#10;Income: ${fmtCents(p.income_cents)}&#10;Spend: ${fmtCents(p.net_spend_cents)}&#10;Savings: ${fmtCents(p.net_savings_cents, true)}</title>
+      <title>${esc(p.period)}&#10;Income: ${fmtCents(p.income_cents)}&#10;Spend: ${fmtCents(p.net_spend_cents)}&#10;Savings: ${fmtCents(p.net_savings_cents, true)}${extLine}</title>
       <rect x="${cx - barW - 2}" y="${padT + chartH - incH}" width="${barW}" height="${incH}" rx="3" fill="#10b981" opacity="${selected ? 1 : 0.78}" />
       <rect class="spend-bar" x="${cx + 2}" y="${padT + chartH - spdH}" width="${barW}" height="${spdH}" rx="3" fill="${spendColor}" />
       <text x="${cx}" y="${H - 12}" text-anchor="middle" fill="${selected ? "#e6eaf2" : "#8b95a8"}" font-size="10" font-weight="${selected ? "700" : "400"}">${esc(p.period)}</text>
@@ -425,12 +518,13 @@ function renderCategories(cats) {
   const maxCents = Math.max(1, ...cats.map((c) => Math.max(0, c.net_spend_cents)));
   box.innerHTML = cats.map((c) => {
     const pct = Math.max(0, Math.min(100, (c.net_spend_cents / maxCents) * 100));
+    const col = safeColor(c.color);
     return `<div class="cat-row" data-cat="${esc(c.category_id)}">
       <div class="cat-top">
-        <span class="cat-name"><span class="cat-dot" style="background:${esc(c.color)}"></span>${esc(c.name)} <span class="muted small">(${c.tx_count})</span></span>
+        <span class="cat-name"><span class="cat-dot" style="background:${col}"></span>${esc(c.name)} <span class="muted small">(${c.tx_count})</span></span>
         <span class="num"><strong>${fmtCents(c.net_spend_cents)}</strong> <span class="muted small">${c.share_pct.toFixed(1)}%</span></span>
       </div>
-      <div class="cat-bar-bg"><div class="cat-bar-fill" style="width:${pct.toFixed(1)}%;background:${esc(c.color)}"></div></div>
+      <div class="cat-bar-bg"><div class="cat-bar-fill" style="width:${pct.toFixed(1)}%;background:${col}"></div></div>
     </div>`;
   }).join("");
 
@@ -451,9 +545,11 @@ async function loadLabelQueue() {
     list.innerHTML = `<div class="muted small" style="padding:18px 0;">All caught up! Every transaction is categorized.</div>`;
     return;
   }
-  const catOptions = state.categories.map((c) => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join("");
-  list.innerHTML = data.transactions.map((tx) => `
-    <div class="queue-item" data-id="${esc(tx.id)}">
+  const catOptions = buildCategoryOptions();
+  list.innerHTML = data.transactions.map((tx) => {
+    const isCheck = /^CHECK(?:\s*#?\s*\d+)?$/i.test(tx.merchant_key || "");
+    return `
+    <div class="queue-item" data-id="${esc(tx.id)}" data-amt="${tx.amount_cents}" data-check="${isCheck ? "1" : "0"}">
       <div>
         <div class="queue-meta">
           <span>${esc(tx.date)}</span>
@@ -461,31 +557,59 @@ async function loadLabelQueue() {
           <strong class="${tx.amount_cents >= 0 ? "positive" : ""}">${fmtCents(tx.amount_cents, true)}</strong>
         </div>
         <div class="queue-desc">${esc(tx.description)}</div>
-        <div class="muted small">Rule key: <code>${esc(tx.merchant_key)}</code></div>
+        <div class="muted small">${isCheck ? `Check key: <code>${esc(tx.merchant_key)}</code> · per-check payee (label individually)` : `Rule key: <code>${esc(tx.merchant_key)}</code>`}</div>
       </div>
       <div class="queue-controls">
         <select class="q-cat">${catOptions}</select>
-        <input class="input q-pattern" type="text" value="${esc(tx.merchant_key)}" title="Pattern saved if clicking Label & Save Rule" style="width:170px;">
-        <button class="btn btn-ghost btn-sm q-once">Label Once</button>
-        <button class="btn btn-primary btn-sm q-rule">Label &amp; Save Rule</button>
+        ${isCheck ? `
+          <button class="btn btn-primary btn-sm q-once">Label Check</button>
+        ` : `
+          <input class="input q-pattern" type="text" value="${esc(tx.merchant_key)}" title="Pattern saved if clicking Label & Save Rule" style="width:170px;">
+          <button class="btn btn-ghost btn-sm q-once">Label Once</button>
+          <button class="btn btn-primary btn-sm q-rule">Label &amp; Save Rule</button>
+        `}
       </div>
     </div>
-  `).join("");
+  `;
+  }).join("");
 
   list.querySelectorAll(".queue-item").forEach((item) => {
     const txId = item.dataset.id;
+    const amt = Number(item.dataset.amt || 0);
     const sel = item.querySelector(".q-cat");
     const pat = item.querySelector(".q-pattern");
+    sel.dataset.prev = sel.value;
+    sel.addEventListener("change", () => {
+      if (sel.value === NEW_CAT_VALUE) {
+        const fallback = sel.dataset.prev || (state.categories[0]?.id || "");
+        openNewCategoryModal({
+          defaultKind: amt > 0 ? "income" : "expense",
+          onCreated: (cat) => {
+            sel.value = cat.id;
+            sel.dataset.prev = cat.id;
+            toast(`Created category "${cat.name}"`);
+          },
+          onCancel: () => { sel.value = fallback; },
+        });
+        return;
+      }
+      sel.dataset.prev = sel.value;
+    });
     item.querySelector(".q-once").addEventListener("click", async () => {
+      if (!sel.value || sel.value === NEW_CAT_VALUE) return;
       await api("/api/label", { method: "POST", body: JSON.stringify({ transaction_id: txId, category_id: sel.value, save_rule: false }) });
       toast("Transaction labeled");
       await Promise.all([loadLabelQueue(), loadSummary()]);
     });
-    item.querySelector(".q-rule").addEventListener("click", async () => {
-      await api("/api/label", { method: "POST", body: JSON.stringify({ transaction_id: txId, category_id: sel.value, save_rule: true, rule_pattern: pat.value }) });
-      toast(`Saved rule "${pat.value}" → ${sel.value}`);
-      await Promise.all([loadLabelQueue(), loadSummary()]);
-    });
+    const ruleBtn = item.querySelector(".q-rule");
+    if (ruleBtn) {
+      ruleBtn.addEventListener("click", async () => {
+        if (!sel.value || sel.value === NEW_CAT_VALUE) return;
+        await api("/api/label", { method: "POST", body: JSON.stringify({ transaction_id: txId, category_id: sel.value, save_rule: true, rule_pattern: pat.value }) });
+        toast(`Saved rule "${pat.value}" → ${sel.value}`);
+        await Promise.all([loadLabelQueue(), loadSummary()]);
+      });
+    }
   });
 }
 
@@ -500,16 +624,17 @@ async function loadTransactions() {
   const data = await api(`/api/transactions?${q.toString()}`);
   document.getElementById("tx-result-count").textContent = `${data.count} rows (${state.period})`;
   const tbody = document.getElementById("tx-tbody");
-  const catOptions = `<option value="">— Uncategorized —</option>` +
-    state.categories.map((c) => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join("");
+  const catOptions = buildCategoryOptions({ includeUncat: true });
 
-  tbody.innerHTML = data.transactions.map((tx) => `
+  tbody.innerHTML = data.transactions.map((tx) => {
+    const isExtTransfer = !tx.transfer_pair_id && catById(tx.category_id)?.kind === "transfer";
+    return `
     <tr>
       <td>${esc(tx.date)}</td>
       <td><span class="pill">${esc(tx.account_slug)}</span></td>
       <td>
         <div>${esc(tx.description)}</div>
-        ${tx.transfer_pair_id ? `<div class="muted small">Paired transfer (${esc(tx.transfer_pair_id)})</div>` : ""}
+        ${tx.transfer_pair_id ? `<div class="muted small">Paired transfer (${esc(tx.transfer_pair_id)})</div>` : (isExtTransfer ? `<div class="muted small">External / unpaired transfer</div>` : "")}
       </td>
       <td>
         <select class="tx-inline-cat" data-id="${esc(tx.id)}">${catOptions}</select>
@@ -517,12 +642,34 @@ async function loadTransactions() {
       </td>
       <td class="num ${tx.amount_cents >= 0 ? "positive" : ""}">${fmtCents(tx.amount_cents, true)}</td>
     </tr>
-  `).join("");
+  `;
+  }).join("");
 
   tbody.querySelectorAll(".tx-inline-cat").forEach((sel, idx) => {
-    sel.value = data.transactions[idx].category_id || "";
+    const tx = data.transactions[idx];
+    sel.value = tx.category_id || "";
+    sel.dataset.prev = sel.value;
     sel.addEventListener("change", async () => {
-      if (!sel.value) return;
+      if (sel.value === NEW_CAT_VALUE) {
+        const fallback = sel.dataset.prev || "";
+        openNewCategoryModal({
+          defaultKind: tx.amount_cents > 0 ? "income" : "expense",
+          onCreated: async (cat) => {
+            sel.value = cat.id;
+            sel.dataset.prev = cat.id;
+            await api("/api/label", { method: "POST", body: JSON.stringify({ transaction_id: sel.dataset.id, category_id: cat.id, save_rule: false }) });
+            toast(`Created "${cat.name}" & labeled transaction`);
+            await loadSummary();
+          },
+          onCancel: () => { sel.value = fallback; },
+        });
+        return;
+      }
+      if (!sel.value) {
+        sel.value = sel.dataset.prev || "";
+        return;
+      }
+      sel.dataset.prev = sel.value;
       await api("/api/label", { method: "POST", body: JSON.stringify({ transaction_id: sel.dataset.id, category_id: sel.value, save_rule: false }) });
       toast("Category updated");
       await loadSummary();
@@ -576,8 +723,11 @@ async function loadRules() {
   const tbody = document.getElementById("rules-tbody");
   tbody.innerHTML = (data.rules || []).map((r) => {
     const cat = catById(r.category_id);
+    const dirBadge = r.direction === "inflow"
+      ? ` <span class="pill" title="Matches inflows (+)">inflow +</span>`
+      : (r.direction === "outflow" ? ` <span class="pill" title="Matches outflows (-)">outflow −</span>` : "");
     return `<tr>
-      <td><code>${esc(r.pattern)}</code></td>
+      <td><code>${esc(r.pattern)}</code>${dirBadge}</td>
       <td>${esc(cat ? cat.name : r.category_id)}</td>
       <td class="muted">${esc(r.source || "user")}</td>
       <td class="num"><button class="btn btn-danger btn-sm del-rule" data-id="${esc(r.id)}">Delete</button></td>
@@ -610,6 +760,12 @@ document.getElementById("period-select").addEventListener("change", (e) => {
   loadSummary();
 });
 document.getElementById("kpi-uncat-card").addEventListener("click", () => switchTab("label"));
+document.getElementById("kpi-ext-transfers-card").addEventListener("click", () => {
+  const xferCat = state.categories.find((c) => c.kind === "transfer")?.id || "transfer";
+  state.txFilters.category = xferCat;
+  document.getElementById("tx-cat-filter").value = xferCat;
+  switchTab("transactions");
+});
 
 document.getElementById("tx-search").addEventListener("input", (e) => { state.txFilters.q = e.target.value; loadTransactions(); });
 document.getElementById("tx-cat-filter").addEventListener("change", (e) => { state.txFilters.category = e.target.value; loadTransactions(); });
@@ -622,11 +778,70 @@ document.getElementById("tx-clear-filters").addEventListener("click", () => {
   loadTransactions();
 });
 
+document.getElementById("rule-category").addEventListener("change", (e) => {
+  const sel = e.target;
+  if (sel.value === NEW_CAT_VALUE) {
+    const fallback = sel.dataset.prev || (state.categories[0]?.id || "");
+    openNewCategoryModal({
+      defaultKind: "expense",
+      onCreated: (cat) => {
+        sel.value = cat.id;
+        sel.dataset.prev = cat.id;
+        toast(`Created category "${cat.name}"`);
+      },
+      onCancel: () => { sel.value = fallback; },
+    });
+    return;
+  }
+  sel.dataset.prev = sel.value;
+});
+
+document.getElementById("btn-new-category").addEventListener("click", () => {
+  openNewCategoryModal({
+    defaultKind: "expense",
+    onCreated: (cat) => toast(`Created category "${cat.name}"`),
+  });
+});
+
+document.getElementById("cat-modal-cancel").addEventListener("click", () => closeNewCategoryModal(true));
+document.getElementById("category-modal").addEventListener("click", (e) => {
+  if (e.target.id === "category-modal") closeNewCategoryModal(true);
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeNewCategoryModal(true);
+});
+
+document.getElementById("category-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const name = document.getElementById("cat-name-input").value.trim();
+  const kind = document.getElementById("cat-kind-input").value;
+  const color = document.getElementById("cat-color-input").value;
+  const errEl = document.getElementById("cat-form-error");
+  errEl.classList.add("hidden");
+  if (!name) return;
+  try {
+    const res = await api("/api/categories", {
+      method: "POST",
+      body: JSON.stringify({ name, kind, color }),
+    });
+    state.categories.push(res.category);
+    refreshAllCategorySelects();
+    const cb = catModalCallbacks;
+    closeNewCategoryModal(false);
+    if (cb?.onCreated) {
+      await cb.onCreated(res.category);
+    }
+  } catch (err) {
+    errEl.textContent = err.message;
+    errEl.classList.remove("hidden");
+  }
+});
+
 document.getElementById("rule-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const pattern = document.getElementById("rule-pattern").value.trim();
   const category_id = document.getElementById("rule-category").value;
-  if (!pattern) return;
+  if (!pattern || !category_id || category_id === NEW_CAT_VALUE) return;
   await api("/api/rules", { method: "POST", body: JSON.stringify({ pattern, category_id }) });
   document.getElementById("rule-pattern").value = "";
   toast("Rule added");

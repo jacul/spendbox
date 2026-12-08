@@ -4,7 +4,7 @@ Self-hosted, local-only PDF bank statement analyzer built as a single static Go 
 
 ## Key Features
 - **Zero cloud LLM exposure:** All PDF extraction, reconciliation, categorization, and analytics run locally.
-- **Replaceable sync inbox:** Watches a local synced folder (`/data/finance/sync/Inbox/`) fed by `rclone bisync` (Google Drive, Dropbox, OneDrive), Syncthing, or `rsync`, and auto-files verified PDFs into `Archive/<account>/<YYYY>/<YYYY-MM>_<account>.pdf` (or `NeedsReview/` on parse/checksum failure).
+- **Replaceable sync inbox:** Watches a local synced folder (`/data/finance/sync/Inbox/`) fed by the bundled one-way Google Drive sync (`rclone`), Syncthing, or `rsync`, and auto-files verified PDFs into `Archive/<account>/<YYYY>/<YYYY-MM>_<account>.pdf` (or `NeedsReview/` on parse/checksum failure).
 - **Penny-exact reconciliation gate:** Verifies extracted debit, credit, and balance totals against each PDF's printed summary figures before accepting a statement.
 - **Plain, inspectable storage:** YAML configs (`accounts.yaml`, `categories.yaml`, `rules.yaml`) + per-statement JSON + `overrides.json` + symlink-safe rolling `.tar.gz` backups.
 - **Built-in password auth & CSRF protection:** `HttpOnly; SameSite=Strict` session cookies with `PBKDF2-SHA256` password hashing (`spendbox hash-password`), no external identity provider required.
@@ -29,11 +29,12 @@ SpendBox is transport-agnostic—any tool syncing `Inbox/`, `NeedsReview/`, and 
 1. Share a single `Finance/` folder (**Editor**) from your main Drive to a dedicated secondary Google account.
 2. On your workstation, run `rclone authorize "drive"` using that secondary account.
 3. On your server, save the remote config to `/var/lib/spendbox/rclone.conf` (`chown spendbox:spendbox`, `chmod 600`—kept writable by `spendbox` so `rclone` can save refreshed OAuth tokens).
-4. Place an empty `.rclone-check` sentinel file in both the remote `Finance/` folder and `/data/finance/sync/`, run the one-time initial resync, then enable `spendbox-sync.timer`:
+4. Place an empty `.rclone-check` sentinel file in both the remote `Finance/` folder and `/data/finance/sync/`, then enable `spendbox-sync.timer`:
    ```bash
-   sudo -u spendbox rclone bisync gdrive: /data/finance/sync --config /var/lib/spendbox/rclone.conf --check-access --check-filename .rclone-check --resync
    sudo systemctl enable --now spendbox-sync.timer
    ```
+
+Every 15 minutes the sync pulls new PDFs from `Finance/Inbox/`, asks SpendBox to ingest them, then moves each original on Drive into `Archive/<account>/<YYYY>/` (or `NeedsReview/`), so `Inbox/` empties itself. It never deletes anything on Drive: Google only lets a file's owner delete it, and the files you upload stay owned by your main account.
 
 ## Adding Your Bank Parsers (Privacy-Safe)
 Keep your bank-specific configs locally in `/etc/spendbox/config.yaml` and `/data/finance/config/accounts.yaml`:

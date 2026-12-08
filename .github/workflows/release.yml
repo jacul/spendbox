@@ -6,10 +6,10 @@ on:
       - "v*.*.*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
+  test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -21,6 +21,17 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq poppler-utils
           go vet ./...
           go test -race ./...
+
+  release:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.24"
       - name: Build release tarballs and SHA256SUMS
         env:
           TAG: ${{ github.ref_name }}
@@ -37,7 +48,7 @@ jobs:
               -o dist/spendbox ./cmd/spendbox
             mkdir -p dist/pkg/deploy
             cp dist/spendbox dist/pkg/spendbox
-            cp deploy/*.service deploy/*.path deploy/*.timer deploy/*.sh dist/pkg/deploy/
+            cp deploy/*.service deploy/*.path deploy/*.timer deploy/*.sh deploy/*.py dist/pkg/deploy/
             tar -C dist/pkg -czf "dist/spendbox_${VER}_${TARGET_OS}_${TARGET_ARCH}.tar.gz" spendbox deploy
             rm -rf dist/pkg dist/spendbox
           done

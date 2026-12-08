@@ -3,17 +3,23 @@ package store
 import (
 	"archive/tar"
 	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"spendbox/internal/config"
 	"spendbox/internal/model"
@@ -28,6 +34,7 @@ type Store struct {
 	accounts    []model.Account
 	categories  []model.Category
 	rules       []model.Rule
+	parsers     []config.ParserConfig
 	statements  map[string]*model.Statement // key: statement.ID
 	overrides   map[string]model.Override   // key: transaction.ID
 	ingested    map[string]model.IngestRecord
@@ -47,7 +54,7 @@ func Open(dataDir string, maxBackups int) (*Store, error) {
 		filepath.Join(dataDir, "backups"),
 	}
 	for _, d := range dirs {
-		if err := os.MkdirAll(d, 0o755); err != nil {
+		if err := os.MkdirAll(d, 0o700); err != nil {
 			return nil, fmt.Errorf("mkdir %s: %w", d, err)
 		}
 	}
@@ -90,9 +97,16 @@ func (s *Store) Reload() error {
 		return fmt.Errorf("load rules.yaml: %w", err)
 	}
 
+	var parsers []config.ParserConfig
+	parsersPath := filepath.Join(s.dataDir, "config", "parsers.yaml")
+	if err := config.LoadYAML(parsersPath, &parsers); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("load parsers.yaml: %w", err)
+	}
+
 	s.accounts = accounts
 	s.categories = categories
 	s.rules = rules
+	s.parsers = parsers
 
 	s.overrides = make(map[string]model.Override)
 	if err := loadJSONOptional(filepath.Join(s.dataDir, "state", "overrides.json"), &s.overrides); err != nil {
@@ -125,6 +139,11 @@ func (s *Store) Reload() error {
 		if err := json.Unmarshal(raw, &st); err != nil {
 			return fmt.Errorf("parse %s: %w", path, err)
 		}
+		for i := range st.Transactions {
+			if strings.TrimSpace(st.Transactions[i].Description) != "" {
+				st.Transactions[i].MerchantKey = model.NormalizeMerchant(st.Transactions[i].Description)
+			}
+		}
 		s.statements[st.ID] = &st
 		return nil
 	})
@@ -151,7 +170,7 @@ func saveJSON(path string, v any) error {
 		return err
 	}
 	data = append(data, '\n')
-	return config.WriteFileAtomic(path, data, 0o644)
+	return config.WriteFileAtomic(path, data, 0o600)
 }
 
 // Accounts returns a copy of configured accounts.
@@ -174,6 +193,68 @@ func (s *Store) SaveAccounts(accounts []model.Account) error {
 	return nil
 }
 
+// SetAccountParserProfile atomically binds an existing account to a parser profile name.
+func (s *Store) SetAccountParserProfile(slug, profileName string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := append([]model.Account(nil), s.accounts...)
+	found := false
+	for i := range next {
+		if next[i].Slug == slug {
+			if next[i].ParserProfile == profileName {
+				return nil
+			}
+			next[i].ParserProfile = profileName
+			found = true
+			break
+		}
+	}
+	if !found {
+		return fmt.Errorf("account %q not found", slug)
+	}
+	if err := config.SaveYAML(filepath.Join(s.dataDir, "config", "accounts.yaml"), next); err != nil {
+		return err
+	}
+	s.accounts = next
+	return nil
+}
+
+// Parsers returns a copy of locally learned declarative parser profiles (config/parsers.yaml).
+func (s *Store) Parsers() []config.ParserConfig {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]config.ParserConfig, len(s.parsers))
+	copy(out, s.parsers)
+	return out
+}
+
+// SaveParser upserts a verified declarative parser profile into config/parsers.yaml atomically.
+func (s *Store) SaveParser(pc config.ParserConfig) error {
+	pc.Name = strings.TrimSpace(pc.Name)
+	if pc.Name == "" {
+		return fmt.Errorf("parser profile name is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := append([]config.ParserConfig(nil), s.parsers...)
+	updated := false
+	for i := range next {
+		if next[i].Name == pc.Name {
+			next[i] = pc
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		next = append(next, pc)
+	}
+	if err := config.SaveYAML(filepath.Join(s.dataDir, "config", "parsers.yaml"), next); err != nil {
+		return err
+	}
+	s.parsers = next
+	return nil
+}
+
 // Categories returns a copy of configured categories.
 func (s *Store) Categories() []model.Category {
 	s.mu.RLock()
@@ -181,6 +262,108 @@ func (s *Store) Categories() []model.Category {
 	out := make([]model.Category, len(s.categories))
 	copy(out, s.categories)
 	return out
+}
+
+// ErrCategoryExists is returned when adding a category whose ID or Name collides with an existing one.
+var ErrCategoryExists = errors.New("category already exists")
+
+var (
+	hexColorRe    = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
+	catSlugPartRe = regexp.MustCompile(`[^a-z0-9]+`)
+	catPalette    = []string{
+		"#3b82f6", "#a855f7", "#14b8a6", "#f43f5e", "#eab308", "#06b6d4",
+		"#ec4899", "#84cc16", "#f97316", "#6366f1", "#10b981", "#64748b",
+	}
+	reservedCategoryIDs = map[string]bool{
+		"all":           true,
+		"uncategorized": true,
+		"__new__":       true,
+		"none":          true,
+	}
+)
+
+// AddCategory validates, assigns a clean slug ID, and appends a new category to config/categories.yaml.
+func (s *Store) AddCategory(cat model.Category) (model.Category, error) {
+	name := strings.Join(strings.Fields(cat.Name), " ")
+	if name == "" || utf8.RuneCountInString(name) > 60 {
+		return model.Category{}, fmt.Errorf("category name must be 1–60 characters")
+	}
+	for _, r := range name {
+		if unicode.IsControl(r) {
+			return model.Category{}, fmt.Errorf("category name must not contain control characters")
+		}
+	}
+
+	kind := cat.Kind
+	if kind == "" {
+		kind = model.KindExpense
+	}
+	switch kind {
+	case model.KindExpense, model.KindIncome, model.KindTransfer:
+	default:
+		return model.Category{}, fmt.Errorf("invalid category kind %q", kind)
+	}
+
+	rawID := strings.TrimSpace(cat.ID)
+	if rawID == "" {
+		rawID = name
+	}
+	slug := strings.Trim(catSlugPartRe.ReplaceAllString(strings.ToLower(rawID), "-"), "-")
+	if len(slug) > 40 {
+		slug = strings.Trim(slug[:40], "-")
+	}
+	if slug == "" {
+		sum := sha256.Sum256([]byte(strings.ToLower(name)))
+		slug = "cat-" + hex.EncodeToString(sum[:4])
+	}
+	if reservedCategoryIDs[slug] {
+		return model.Category{}, fmt.Errorf("category name %q uses a reserved identifier", name)
+	}
+
+	color := strings.TrimSpace(cat.Color)
+	if color != "" {
+		if !hexColorRe.MatchString(color) {
+			return model.Category{}, fmt.Errorf("invalid color %q (expected #RRGGBB)", color)
+		}
+		color = strings.ToLower(color)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for _, existing := range s.categories {
+		if strings.EqualFold(existing.ID, slug) || strings.EqualFold(existing.Name, name) {
+			return model.Category{}, ErrCategoryExists
+		}
+	}
+	if color == "" {
+		used := make(map[string]bool, len(s.categories))
+		for _, existing := range s.categories {
+			used[strings.ToLower(existing.Color)] = true
+		}
+		for _, candidate := range catPalette {
+			if !used[candidate] {
+				color = candidate
+				break
+			}
+		}
+		if color == "" {
+			color = catPalette[len(s.categories)%len(catPalette)]
+		}
+	}
+
+	created := model.Category{
+		ID:    slug,
+		Name:  name,
+		Kind:  kind,
+		Color: color,
+	}
+	next := append(append([]model.Category(nil), s.categories...), created)
+	if err := config.SaveYAML(filepath.Join(s.dataDir, "config", "categories.yaml"), next); err != nil {
+		return model.Category{}, err
+	}
+	s.categories = next
+	return created, nil
 }
 
 // Rules returns a copy of configured merchant rules.
@@ -192,19 +375,43 @@ func (s *Store) Rules() []model.Rule {
 	return out
 }
 
+// ErrBroadRulePattern is returned when a rule pattern is dangerously broad (e.g. bare "CHECK").
+var ErrBroadRulePattern = errors.New(`rule pattern "CHECK" is too broad (matches CHECKING and all paper checks); label checks individually or specify CHECK #<number>`)
+
 // AddRule appends or updates a merchant rule in config/rules.yaml.
+// LLM-suggested rules (Source "llm") never modify an existing rule a human created or edited,
+// and never create rules for paper checks.
 func (s *Store) AddRule(rule model.Rule) error {
+	pat := strings.TrimSpace(rule.Pattern)
+	if pat == "" {
+		return fmt.Errorf("rule pattern is required")
+	}
+	if rule.Source == "llm" && model.IsCheckMerchant(pat) {
+		return nil
+	}
+	if strings.EqualFold(pat, "CHECK") {
+		return ErrBroadRulePattern
+	}
+	dir := strings.ToLower(strings.TrimSpace(rule.Direction))
+	switch dir {
+	case "", "inflow", "outflow":
+	default:
+		return fmt.Errorf("invalid rule direction %q", rule.Direction)
+	}
+	rule.Pattern = pat
+	rule.Direction = dir
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if rule.ID == "" {
-		rule.ID = fmt.Sprintf("rule-%d", time.Now().UTC().UnixNano())
-	}
 	if rule.CreatedAt.IsZero() {
 		rule.CreatedAt = time.Now().UTC()
 	}
 	updated := false
 	for i := range s.rules {
-		if strings.EqualFold(s.rules[i].Pattern, rule.Pattern) && s.rules[i].Account == rule.Account {
+		if strings.EqualFold(s.rules[i].Pattern, rule.Pattern) && s.rules[i].Account == rule.Account && s.rules[i].Direction == rule.Direction {
+			if rule.Source == "llm" && s.rules[i].Source != "llm" {
+				return nil
+			}
 			s.rules[i].CategoryID = rule.CategoryID
 			s.rules[i].Source = rule.Source
 			s.rules[i].CreatedAt = rule.CreatedAt
@@ -213,9 +420,41 @@ func (s *Store) AddRule(rule model.Rule) error {
 		}
 	}
 	if !updated {
+		if rule.ID == "" || s.ruleIDExistsLocked(rule.ID) {
+			rule.ID = fmt.Sprintf("rule-%d", time.Now().UTC().UnixNano())
+		}
 		s.rules = append(s.rules, rule)
 	}
 	return config.SaveYAML(filepath.Join(s.dataDir, "config", "rules.yaml"), s.rules)
+}
+
+// ClearLLMRules removes all auto-generated rules (Source == "llm") while preserving user and default rules.
+func (s *Store) ClearLLMRules() (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	kept := make([]model.Rule, 0, len(s.rules))
+	removed := 0
+	for _, r := range s.rules {
+		if r.Source == "llm" {
+			removed++
+			continue
+		}
+		kept = append(kept, r)
+	}
+	if err := config.SaveYAML(filepath.Join(s.dataDir, "config", "rules.yaml"), kept); err != nil {
+		return 0, err
+	}
+	s.rules = kept
+	return removed, nil
+}
+
+func (s *Store) ruleIDExistsLocked(id string) bool {
+	for _, r := range s.rules {
+		if r.ID == id {
+			return true
+		}
+	}
+	return false
 }
 
 // DeleteRule removes a rule by ID.
@@ -260,10 +499,25 @@ func (s *Store) IsIngested(sha256Hex string) (model.IngestRecord, bool) {
 	return rec, ok
 }
 
+// ErrStatementConflict is returned when a different PDF already produced a statement with the same ID
+// (same account + statement month). Callers should route the new PDF to NeedsReview instead of overwriting.
+var ErrStatementConflict = errors.New("a different statement with the same account and month is already ingested")
+
+// StatementConflict reports whether saving statement id from sourceSHA256 would overwrite a different statement.
+func (s *Store) StatementConflict(id, sourceSHA256 string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	prev, ok := s.statements[id]
+	return ok && prev.SourceSHA256 != sourceSHA256
+}
+
 // SaveStatement persists a parsed statement and its ingestion record.
 func (s *Store) SaveStatement(st *model.Statement, rec model.IngestRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if prev, ok := s.statements[st.ID]; ok && prev.SourceSHA256 != st.SourceSHA256 {
+		return fmt.Errorf("%w: %s", ErrStatementConflict, st.ID)
+	}
 	outPath := filepath.Join(s.dataDir, "parsed", st.AccountSlug, st.StatementMonth+".json")
 	if err := saveJSON(outPath, st); err != nil {
 		return err
@@ -367,13 +621,19 @@ func (s *Store) CreateBackup(reason string) (string, error) {
 		safeReason = "snapshot"
 	}
 	backupDir := filepath.Join(s.dataDir, "backups")
-	if err := os.MkdirAll(backupDir, 0o755); err != nil {
+	if err := os.MkdirAll(backupDir, 0o700); err != nil {
 		return "", err
 	}
 	dst := filepath.Join(backupDir, fmt.Sprintf("spendbox-%s-%s.tar.gz", ts, safeReason))
-	tmp := dst + ".tmp"
-	f, err := os.Create(tmp)
+	// Random name + O_EXCL (via CreateTemp): never follows or reuses a pre-planted path.
+	f, err := os.CreateTemp(backupDir, ".tmp-backup-*")
 	if err != nil {
+		return "", err
+	}
+	tmp := f.Name()
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		os.Remove(tmp)
 		return "", err
 	}
 	gw := gzip.NewWriter(f)
@@ -385,20 +645,12 @@ func (s *Store) CreateBackup(reason string) (string, error) {
 			if err != nil {
 				return err
 			}
-			// Security: strictly refuse symlinks so a root-run pre-update backup can never
-			// follow a symlink planted by an unprivileged user outside DataDir.
+			// Security: refuse symlinks and non-regular files outright.
 			if d.Type()&fs.ModeSymlink != 0 {
 				return fmt.Errorf("refusing to archive symlink %s", path)
 			}
 			if d.IsDir() {
 				return nil
-			}
-			info, err := os.Lstat(path)
-			if err != nil {
-				return err
-			}
-			if info.Mode()&fs.ModeSymlink != 0 || !info.Mode().IsRegular() {
-				return fmt.Errorf("refusing to archive non-regular file %s", path)
 			}
 			rel, err := filepath.Rel(s.dataDir, path)
 			if err != nil {
@@ -408,6 +660,19 @@ func (s *Store) CreateBackup(reason string) (string, error) {
 			if rel == filepath.Join("state", "sessions.json") {
 				return nil
 			}
+			// Open without following symlinks, then fstat the opened fd (no Lstat->Open race).
+			in, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+			if err != nil {
+				return err
+			}
+			defer in.Close()
+			info, err := in.Stat()
+			if err != nil {
+				return err
+			}
+			if !info.Mode().IsRegular() {
+				return fmt.Errorf("refusing to archive non-regular file %s", path)
+			}
 			hdr, err := tar.FileInfoHeader(info, "")
 			if err != nil {
 				return err
@@ -416,12 +681,7 @@ func (s *Store) CreateBackup(reason string) (string, error) {
 			if err := tw.WriteHeader(hdr); err != nil {
 				return err
 			}
-			in, err := os.Open(path)
-			if err != nil {
-				return err
-			}
-			defer in.Close()
-			_, err = io.Copy(tw, in)
+			_, err = io.Copy(tw, io.LimitReader(in, info.Size()))
 			return err
 		})
 		if err != nil {
@@ -443,26 +703,28 @@ func (s *Store) CreateBackup(reason string) (string, error) {
 		os.Remove(tmp)
 		return "", err
 	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return "", err
+	}
 	if err := f.Close(); err != nil {
 		os.Remove(tmp)
 		return "", err
 	}
 	if err := os.Rename(tmp, dst); err != nil {
+		os.Remove(tmp)
 		return "", err
 	}
-	// Preserve DataDir ownership if CreateBackup was invoked by root (e.g. spendbox-updater.service).
-	if di, err := os.Stat(s.dataDir); err == nil {
-		if st, ok := di.Sys().(*syscall.Stat_t); ok && os.Geteuid() == 0 {
-			_ = os.Chown(dst, int(st.Uid), int(st.Gid))
-		}
-	}
+	// Backups are always created as the DataDir owner (the root updater delegates via
+	// `spendbox internal-update-op backup`), so no chown is needed here.
 	s.pruneBackups(backupDir)
 	return dst, nil
 }
 
-// SyncStatus represents the latest outcome of the external sync service (e.g. rclone bisync).
+// SyncStatus represents the latest outcome of the external sync service (spendbox-sync.service).
 type SyncStatus struct {
-	State     string    `json:"state"` // "", "ok", "failed"
+	State     string    `json:"state"` // "", "ok", "warning", "failed"
 	Message   string    `json:"message,omitempty"`
 	UpdatedAt time.Time `json:"updated_at,omitempty"`
 }

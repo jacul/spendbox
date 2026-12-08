@@ -20,14 +20,17 @@ const (
 
 // PeriodBucket aggregates cashflow and per-category net spend for one month, quarter, or year.
 type PeriodBucket struct {
-	Period            string           `json:"period"` // "2026-11", "2026-Q4", "2026"
-	IncomeCents       int64            `json:"income_cents"`
-	NetSpendCents     int64            `json:"net_spend_cents"` // Positive number representing net spending (refunds netted)
-	NetSavingsCents   int64            `json:"net_savings_cents"`
-	SavingsRatePct    float64          `json:"savings_rate_pct"`
-	TransfersCents    int64            `json:"transfers_cents"`
-	UncategorizedCnt  int              `json:"uncategorized_count"`
-	CategorySpend     map[string]int64 `json:"category_spend"` // category_id -> positive net spend cents
+	Period                    string           `json:"period"` // "2026-11", "2026-Q4", "2026"
+	IncomeCents               int64            `json:"income_cents"`
+	NetSpendCents             int64            `json:"net_spend_cents"` // Positive number representing net spending (refunds netted)
+	NetSavingsCents           int64            `json:"net_savings_cents"`
+	SavingsRatePct            float64          `json:"savings_rate_pct"`
+	TransfersCents            int64            `json:"transfers_cents"`
+	ExternalTransfersInCents  int64            `json:"external_transfers_in_cents"`  // Unpaired transfer inflows (>0)
+	ExternalTransfersOutCents int64            `json:"external_transfers_out_cents"` // Unpaired transfer outflows (positive magnitude)
+	NetExternalTransfersCents int64            `json:"net_external_transfers_cents"` // In - Out (+ = net pulled in, - = net sent out)
+	UncategorizedCnt          int              `json:"uncategorized_count"`
+	CategorySpend             map[string]int64 `json:"category_spend"` // category_id -> positive net spend cents
 }
 
 // CategorySummary summarizes spending for a single category over the selected window.
@@ -42,18 +45,21 @@ type CategorySummary struct {
 
 // SummaryResponse is returned by GET /api/summary.
 type SummaryResponse struct {
-	Granularity       Granularity       `json:"granularity"`
-	SelectedPeriod    string            `json:"selected_period"` // "all" or specific period bucket
-	AvailablePeriods  []string          `json:"available_periods"`
-	TotalIncomeCents  int64             `json:"total_income_cents"`
-	TotalSpendCents   int64             `json:"total_spend_cents"`
-	NetSavingsCents   int64             `json:"net_savings_cents"`
-	SavingsRatePct    float64           `json:"savings_rate_pct"`
-	UncategorizedCnt  int               `json:"uncategorized_count"`
-	StatementCount    int               `json:"statement_count"`
-	TransactionCount  int               `json:"transaction_count"`
-	Periods           []PeriodBucket    `json:"periods"`
-	Categories        []CategorySummary `json:"categories"`
+	Granularity               Granularity       `json:"granularity"`
+	SelectedPeriod            string            `json:"selected_period"` // "all" or specific period bucket
+	AvailablePeriods          []string          `json:"available_periods"`
+	TotalIncomeCents          int64             `json:"total_income_cents"`
+	TotalSpendCents           int64             `json:"total_spend_cents"`
+	NetSavingsCents           int64             `json:"net_savings_cents"`
+	SavingsRatePct            float64           `json:"savings_rate_pct"`
+	ExternalTransfersInCents  int64             `json:"external_transfers_in_cents"`
+	ExternalTransfersOutCents int64             `json:"external_transfers_out_cents"`
+	NetExternalTransfersCents int64             `json:"net_external_transfers_cents"`
+	UncategorizedCnt          int               `json:"uncategorized_count"`
+	StatementCount            int               `json:"statement_count"`
+	TransactionCount          int               `json:"transaction_count"`
+	Periods                   []PeriodBucket    `json:"periods"`
+	Categories                []CategorySummary `json:"categories"`
 }
 
 // PeriodKey converts a YYYY-MM-DD transaction date into a monthly, quarterly, or yearly key.
@@ -122,6 +128,11 @@ func Compute(txs []model.Transaction, categories []model.Category, g Granularity
 		case model.KindTransfer:
 			if tx.AmountCents < 0 {
 				b.TransfersCents += -tx.AmountCents
+				if tx.TransferPairID == "" {
+					b.ExternalTransfersOutCents += -tx.AmountCents
+				}
+			} else if tx.AmountCents > 0 && tx.TransferPairID == "" {
+				b.ExternalTransfersInCents += tx.AmountCents
 			}
 		case model.KindIncome:
 			b.IncomeCents += tx.AmountCents
@@ -136,6 +147,7 @@ func Compute(txs []model.Transaction, categories []model.Category, g Granularity
 	avail := make([]string, 0, len(bucketMap))
 	for _, b := range bucketMap {
 		b.NetSavingsCents = b.IncomeCents - b.NetSpendCents
+		b.NetExternalTransfersCents = b.ExternalTransfersInCents - b.ExternalTransfersOutCents
 		if b.IncomeCents > 0 {
 			b.SavingsRatePct = float64(b.NetSavingsCents) * 100 / float64(b.IncomeCents)
 		}
@@ -152,7 +164,7 @@ func Compute(txs []model.Transaction, categories []model.Category, g Granularity
 	// Compute totals and category breakdown for selectedPeriod ("all" or specific period).
 	catNet := make(map[string]int64)
 	catCount := make(map[string]int)
-	var totalIncome, totalSpend int64
+	var totalIncome, totalSpend, extIn, extOut int64
 	var uncatCount, txCount int
 
 	for _, tx := range txs {
@@ -172,7 +184,14 @@ func Compute(txs []model.Transaction, categories []model.Category, g Granularity
 		}
 		switch cat.Kind {
 		case model.KindTransfer:
-			// Excluded from income/spend totals
+			// Excluded from income/spend totals; track unpaired external transfers separately.
+			if tx.TransferPairID == "" {
+				if tx.AmountCents < 0 {
+					extOut += -tx.AmountCents
+				} else if tx.AmountCents > 0 {
+					extIn += tx.AmountCents
+				}
+			}
 		case model.KindIncome:
 			totalIncome += tx.AmountCents
 		default:
@@ -223,17 +242,20 @@ func Compute(txs []model.Transaction, categories []model.Category, g Granularity
 	}
 
 	return SummaryResponse{
-		Granularity:      g,
-		SelectedPeriod:   selectedPeriod,
-		AvailablePeriods: avail,
-		TotalIncomeCents: totalIncome,
-		TotalSpendCents:  totalSpend,
-		NetSavingsCents:  netSavings,
-		SavingsRatePct:   savingsRate,
-		UncategorizedCnt: uncatCount,
-		StatementCount:   statementCount,
-		TransactionCount: txCount,
-		Periods:          periods,
-		Categories:       catSummaries,
+		Granularity:               g,
+		SelectedPeriod:            selectedPeriod,
+		AvailablePeriods:          avail,
+		TotalIncomeCents:          totalIncome,
+		TotalSpendCents:           totalSpend,
+		NetSavingsCents:           netSavings,
+		SavingsRatePct:            savingsRate,
+		ExternalTransfersInCents:  extIn,
+		ExternalTransfersOutCents: extOut,
+		NetExternalTransfersCents: extIn - extOut,
+		UncategorizedCnt:          uncatCount,
+		StatementCount:            statementCount,
+		TransactionCount:          txCount,
+		Periods:                   periods,
+		Categories:                catSummaries,
 	}
 }

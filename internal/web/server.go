@@ -6,6 +6,7 @@ import (
 	"embed"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"net/http"
 	"os"
@@ -51,13 +52,18 @@ type Server struct {
 	internalToken string
 	anonCSRF      string // Used only when passwordHash == "" (demo/local mode)
 
-	mu            sync.Mutex
-	sessions      map[string]session
-	failedLogins  int
-	lockedUntil   time.Time
+	mu           sync.Mutex
+	sessions     map[string]session
+	failedLogins int
+	lockouts     int // consecutive lockouts, for exponential backoff
+	lockedUntil  time.Time
+	loginMu      sync.Mutex // serializes password verification so parallel guesses cannot bypass the lockout
 
 	mux *http.ServeMux
 }
+
+// maxRequestBody caps every request body (the API only accepts small JSON documents).
+const maxRequestBody = 1 << 20
 
 // New constructs the HTTP server with optional password auth and CSRF protection.
 func New(version string, st *store.Store, cat *categorizer.Engine, ing *ingest.Service, upd *updater.Manager, opts ...Options) *Server {
@@ -146,6 +152,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Referrer-Policy", "same-origin")
+	if r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
+	}
 	s.mux.ServeHTTP(w, r)
 }
 
@@ -164,6 +173,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/update/status", s.withAuth(s.handleUpdateStatus))
 
 	// Auth + CSRF-protected write endpoints
+	s.mux.HandleFunc("POST /api/categories", s.withAuth(s.withCSRF(s.handleAddCategory)))
 	s.mux.HandleFunc("POST /api/label", s.withAuth(s.withCSRF(s.handleLabel)))
 	s.mux.HandleFunc("POST /api/rules", s.withAuth(s.withCSRF(s.handleAddRule)))
 	s.mux.HandleFunc("DELETE /api/rules/{id}", s.withAuth(s.withCSRF(s.handleDeleteRule)))
@@ -255,6 +265,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 		return
 	}
+	// One verification at a time: parallel requests queue here instead of all racing past the lockout check.
+	s.loginMu.Lock()
+	defer s.loginMu.Unlock()
 	s.mu.Lock()
 	if time.Now().Before(s.lockedUntil) {
 		wait := int(time.Until(s.lockedUntil).Seconds()) + 1
@@ -267,7 +280,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Password string `json:"password"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 		return
 	}
@@ -275,7 +288,13 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		s.failedLogins++
 		if s.failedLogins >= 5 {
-			s.lockedUntil = time.Now().Add(30 * time.Second)
+			// 30s, 60s, 120s, ... capped at 15 minutes.
+			backoff := 30 * time.Second << min(s.lockouts, 5)
+			if backoff > 15*time.Minute {
+				backoff = 15 * time.Minute
+			}
+			s.lockedUntil = time.Now().Add(backoff)
+			s.lockouts++
 			s.failedLogins = 0
 		}
 		s.mu.Unlock()
@@ -288,6 +307,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	exp := time.Now().Add(7 * 24 * time.Hour)
 	s.mu.Lock()
 	s.failedLogins = 0
+	s.lockouts = 0
 	s.sessions[sid] = session{CSRFToken: csrf, ExpiresAt: exp}
 	s.saveSessionsLocked()
 	s.mu.Unlock()
@@ -422,6 +442,10 @@ func (s *Server) handleLabel(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "transaction_id and category_id are required"})
 		return
 	}
+	if !s.validCategory(body.CategoryID) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown category_id"})
+		return
+	}
 	if err := s.store.SetOverride(model.Override{
 		TransactionID: body.TransactionID,
 		CategoryID:    body.CategoryID,
@@ -449,7 +473,11 @@ func (s *Server) handleLabel(w http.ResponseWriter, r *http.Request) {
 				Source:     "user",
 			}
 			if err := s.store.AddRule(rule); err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				status := http.StatusInternalServerError
+				if errors.Is(err, store.ErrBroadRulePattern) {
+					status = http.StatusBadRequest
+				}
+				writeJSON(w, status, map[string]string{"error": err.Error()})
 				return
 			}
 			savedRule = &rule
@@ -465,6 +493,44 @@ func (s *Server) handleGetRules(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"rules": s.store.Rules()})
 }
 
+func (s *Server) handleAddCategory(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Name  string             `json:"name"`
+		Kind  model.CategoryKind `json:"kind"`
+		Color string             `json:"color"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	created, err := s.store.AddCategory(model.Category{
+		Name:  body.Name,
+		Kind:  body.Kind,
+		Color: body.Color,
+	})
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, store.ErrCategoryExists) {
+			status = http.StatusConflict
+		}
+		writeJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"ok":       true,
+		"category": created,
+	})
+}
+
+func (s *Server) validCategory(id string) bool {
+	for _, c := range s.store.Categories() {
+		if c.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) handleAddRule(w http.ResponseWriter, r *http.Request) {
 	var rule model.Rule
 	if err := json.NewDecoder(r.Body).Decode(&rule); err != nil {
@@ -475,9 +541,18 @@ func (s *Server) handleAddRule(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "pattern and category_id are required"})
 		return
 	}
+	if !s.validCategory(rule.CategoryID) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown category_id"})
+		return
+	}
+	rule.ID = "" // server-assigned; client IDs could collide and DeleteRule removes every match
 	rule.Source = "user"
 	if err := s.store.AddRule(rule); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		status := http.StatusInternalServerError
+		if errors.Is(err, store.ErrBroadRulePattern) {
+			status = http.StatusBadRequest
+		}
+		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})

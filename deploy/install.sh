@@ -28,9 +28,9 @@ if [[ -n "$TOKEN" ]]; then
   AUTH_HEADER=(-H "Authorization: Bearer ${TOKEN}")
 fi
 
-echo "==> Installing system dependencies (poppler-utils, rclone, curl, jq, openssl)..."
+echo "==> Installing system dependencies (poppler-utils, rclone, curl, jq, openssl, python3)..."
 apt-get update -qq
-apt-get install -y -qq poppler-utils rclone curl jq tar ca-certificates openssl util-linux
+apt-get install -y -qq poppler-utils rclone curl jq tar ca-certificates openssl util-linux python3
 
 if [[ "$VERSION" == "latest" ]]; then
   API_URL="https://api.github.com/repos/${REPO}/releases/latest"
@@ -99,7 +99,7 @@ fi
 GENERATED_PW=""
 if [[ ! -f /etc/spendbox/env ]]; then
   GENERATED_PW="$(openssl rand -base64 18 | tr -dc 'A-Za-z0-9' | head -c 16)"
-  AUTH_HASH="$(/usr/local/bin/spendbox hash-password "$GENERATED_PW")"
+  AUTH_HASH="$(printf '%s\n' "$GENERATED_PW" | /usr/local/bin/spendbox hash-password -stdin)"
   INTERNAL_TOK="$(openssl rand -hex 24)"
   cat > /etc/spendbox/env <<EOF
 SPENDBOX_AUTH_HASH=${AUTH_HASH}
@@ -114,6 +114,7 @@ fi
 
 if [[ -d "${TMP_DIR}/deploy" ]]; then
   install -o root -g root -m 0755 "${TMP_DIR}/deploy/spendbox-sync.sh" /usr/local/lib/spendbox/sync.sh
+  install -o root -g root -m 0755 "${TMP_DIR}/deploy/spendbox_drive_sync.py" /usr/local/lib/spendbox/drive_sync.py
   install -m 0644 "${TMP_DIR}/deploy/spendbox.service" /etc/systemd/system/spendbox.service
   install -m 0644 "${TMP_DIR}/deploy/spendbox-updater.path" /etc/systemd/system/spendbox-updater.path
   install -m 0644 "${TMP_DIR}/deploy/spendbox-updater.service" /etc/systemd/system/spendbox-updater.service
@@ -130,4 +131,4 @@ if [[ -n "$GENERATED_PW" ]]; then
 fi
 echo "    Config:      /etc/spendbox/config.yaml"
 echo "    Accounts:    /data/finance/config/accounts.yaml"
-echo "    Next step:   Save rclone config to /var/lib/spendbox/rclone.conf (chown spendbox:spendbox, chmod 600) and enable spendbox-sync.timer"
+echo "    Next step:   Save rclone config to /var/lib/spendbox/rclone.conf (chown spendbox:spendbox, chmod 600), add .rclone-check sentinels, and enable spendbox-sync.timer"

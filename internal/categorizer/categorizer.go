@@ -18,10 +18,21 @@ type Suggestion struct {
 	CleanName   string  `json:"clean_name,omitempty"`
 }
 
+// MerchantInput carries transaction context (sign/direction, account type, sample description)
+// alongside the normalized merchant key so an LLM classifier does not confuse deposits,
+// brokerage/savings transfers, and retail purchases.
+type MerchantInput struct {
+	MerchantKey       string            `json:"merchant_key"`
+	AccountType       model.AccountType `json:"account_type,omitempty"`       // "checking", "savings", "credit_card"
+	Direction         string            `json:"direction,omitempty"`          // "outflow" (<0), "inflow" (>0), "mixed"
+	TxCount           int               `json:"tx_count,omitempty"`
+	SampleDescription string            `json:"sample_description,omitempty"` // Representative raw description (truncated)
+}
+
 // LocalLLMClassifier is the clean v2 extension hook for plugging in a local LLM
 // (e.g. Ollama / llama.cpp / mlx-lm) without changing the core categorization pipeline.
 type LocalLLMClassifier interface {
-	ClassifyBatch(ctx context.Context, merchants []string, categories []model.Category) ([]Suggestion, error)
+	ClassifyBatch(ctx context.Context, items []MerchantInput, categories []model.Category) ([]Suggestion, error)
 }
 
 // Engine projects deterministic rules, transfer matching, and human overrides onto raw transactions.
@@ -53,9 +64,13 @@ func (e *Engine) Apply(raw []model.Transaction, rules []model.Rule, overrides ma
 			tx.Note = ov.Note
 			continue
 		}
-		if ruleID, catID, ok := matchRule(*tx, compiled); ok {
+		if ruleID, catID, src, ok := matchRule(*tx, compiled); ok {
 			tx.CategoryID = catID
-			tx.CategorySource = "rule"
+			if src == "llm" {
+				tx.CategorySource = "llm"
+			} else {
+				tx.CategorySource = "rule"
+			}
 			tx.MatchedRuleID = ruleID
 		}
 	}
@@ -72,7 +87,11 @@ type compiledRule struct {
 }
 
 func compileRules(rules []model.Rule) []compiledRule {
-	out := make([]compiledRule, 0, len(rules))
+	// Evaluate strictly in priority order: user rules > bundled default starter rules > LLM-generated rules.
+	// This guarantees explicit human rules always beat both starter defaults and LLM guesses.
+	userRules := make([]compiledRule, 0, len(rules))
+	defaultRules := make([]compiledRule, 0)
+	llmRules := make([]compiledRule, 0)
 	for _, r := range rules {
 		cr := compiledRule{rule: r}
 		if strings.HasPrefix(r.Pattern, "re:") {
@@ -82,39 +101,64 @@ func compileRules(rules []model.Rule) []compiledRule {
 		} else {
 			cr.upper = strings.ToUpper(strings.TrimSpace(r.Pattern))
 		}
-		out = append(out, cr)
+		switch r.Source {
+		case "llm":
+			llmRules = append(llmRules, cr)
+		case "default":
+			defaultRules = append(defaultRules, cr)
+		default:
+			userRules = append(userRules, cr)
+		}
 	}
+	out := make([]compiledRule, 0, len(userRules)+len(defaultRules)+len(llmRules))
+	out = append(out, userRules...)
+	out = append(out, defaultRules...)
+	out = append(out, llmRules...)
 	return out
 }
 
-func matchRule(tx model.Transaction, rules []compiledRule) (string, string, bool) {
+func matchRule(tx model.Transaction, rules []compiledRule) (string, string, string, bool) {
 	descUpper := strings.ToUpper(tx.Description)
 	keyUpper := strings.ToUpper(tx.MerchantKey)
 	for _, cr := range rules {
 		if cr.rule.Account != "" && cr.rule.Account != tx.AccountSlug {
 			continue
 		}
+		if cr.rule.Direction == "inflow" && tx.AmountCents <= 0 {
+			continue
+		}
+		if cr.rule.Direction == "outflow" && tx.AmountCents >= 0 {
+			continue
+		}
 		if cr.re != nil {
 			if cr.re.MatchString(tx.Description) || cr.re.MatchString(tx.MerchantKey) {
-				return cr.rule.ID, cr.rule.CategoryID, true
+				return cr.rule.ID, cr.rule.CategoryID, cr.rule.Source, true
 			}
 		} else if cr.upper != "" {
 			if strings.Contains(descUpper, cr.upper) || strings.Contains(keyUpper, cr.upper) {
-				return cr.rule.ID, cr.rule.CategoryID, true
+				return cr.rule.ID, cr.rule.CategoryID, cr.rule.Source, true
 			}
 		}
 	}
-	return "", "", false
+	return "", "", "", false
 }
 
 func pairTransfers(txs []model.Transaction) {
 	const maxDayGap = 5
 	dates := make([]time.Time, len(txs))
 	validDate := make([]bool, len(txs))
+	byAbsAmount := make(map[int64][]int, len(txs))
 	for i, tx := range txs {
 		if t, err := time.Parse("2006-01-02", tx.Date); err == nil {
 			dates[i] = t
 			validDate[i] = true
+			if tx.AmountCents != 0 {
+				abs := tx.AmountCents
+				if abs < 0 {
+					abs = -abs
+				}
+				byAbsAmount[abs] = append(byAbsAmount[abs], i)
+			}
 		}
 	}
 
@@ -127,10 +171,14 @@ func pairTransfers(txs []model.Transaction) {
 		if txs[i].CategorySource == "override" && txs[i].CategoryID != "transfer" {
 			continue
 		}
+		abs := txs[i].AmountCents
+		if abs < 0 {
+			abs = -abs
+		}
 		bestJ := -1
 		bestDays := maxDayGap + 1
-		for j := i + 1; j < len(txs); j++ {
-			if paired[j] || !validDate[j] {
+		for _, j := range byAbsAmount[abs] {
+			if j <= i || paired[j] || !validDate[j] {
 				continue
 			}
 			if txs[i].AccountSlug == txs[j].AccountSlug {
@@ -146,7 +194,7 @@ func pairTransfers(txs []model.Transaction) {
 			if gap > maxDayGap {
 				continue
 			}
-			// Require at least one side to already look like a transfer/payment OR uncategorized.
+			// Require at least one side to already look like a transfer/payment.
 			if !(looksLikeTransfer(txs[i]) || looksLikeTransfer(txs[j])) {
 				continue
 			}
@@ -177,7 +225,7 @@ func looksLikeTransfer(tx model.Transaction) bool {
 		return true
 	}
 	u := strings.ToUpper(tx.Description)
-	for _, kw := range []string{"PAYMENT", "AUTOPAY", "TRANSFER", "XFER", "CARD", "SAVINGS", "CHECKING"} {
+	for _, kw := range []string{"PAYMENT", "AUTOPAY", "TRANSFER", "XFER", "CREDIT CARD", "CARDMEMBER", "CRCARDPMT", "EPAY", "SAVINGS", "CHECKING"} {
 		if strings.Contains(u, kw) {
 			return true
 		}

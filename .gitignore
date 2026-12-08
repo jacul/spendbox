@@ -1,5 +1,11 @@
 /spendbox
 dist/
 *.pdf
+*.PDF
+*.gguf
+*.safetensors
+*.jsonl
 /data/
+__pycache__/
+*.pyc
 .DS_Store

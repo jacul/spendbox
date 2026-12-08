@@ -44,19 +44,20 @@ type Category struct {
 // Rule maps normalized or raw merchant descriptions to a category deterministically.
 type Rule struct {
 	ID         string    `yaml:"id" json:"id"`
-	Pattern    string    `yaml:"pattern" json:"pattern"`                       // Case-insensitive substring or regex (prefix "re:")
+	Pattern    string    `yaml:"pattern" json:"pattern"` // Case-insensitive substring or regex (prefix "re:")
 	CategoryID string    `yaml:"category_id" json:"category_id"`
-	Account    string    `yaml:"account,omitempty" json:"account,omitempty"`   // Optional account slug filter
+	Account    string    `yaml:"account,omitempty" json:"account,omitempty"`     // Optional account slug filter
+	Direction  string    `yaml:"direction,omitempty" json:"direction,omitempty"` // Optional: "inflow" (>0) or "outflow" (<0)
 	CreatedAt  time.Time `yaml:"created_at,omitempty" json:"created_at,omitempty"`
-	Source     string    `yaml:"source,omitempty" json:"source,omitempty"`     // "default", "user", "llm" (v2)
+	Source     string    `yaml:"source,omitempty" json:"source,omitempty"` // "default", "user", "llm" (v2)
 }
 
 // ReceiptRef is the v2 extension hook for attaching scanned receipts from a separate Receipt Dropbox service.
 type ReceiptRef struct {
-	ReceiptID string `json:"receipt_id"`
-	FilePath  string `json:"file_path,omitempty"`
-	Merchant  string `json:"merchant,omitempty"`
-	TotalCents int64 `json:"total_cents,omitempty"`
+	ReceiptID  string `json:"receipt_id"`
+	FilePath   string `json:"file_path,omitempty"`
+	Merchant   string `json:"merchant,omitempty"`
+	TotalCents int64  `json:"total_cents,omitempty"`
 }
 
 // Transaction is a normalized financial line item extracted from a bank statement PDF.
@@ -65,20 +66,20 @@ type ReceiptRef struct {
 //   - AmountCents < 0 => outflow / spending / debit (e.g. -4599 = -$45.99 purchase)
 //   - AmountCents > 0 => inflow / credit / refund / paycheck / payment received
 type Transaction struct {
-	ID              string      `json:"id"`
-	StatementID     string      `json:"statement_id"`
-	AccountSlug     string      `json:"account_slug"`
-	Date            string      `json:"date"` // YYYY-MM-DD (transaction date)
-	PostDate        string      `json:"post_date,omitempty"`
-	Description     string      `json:"description"`
-	MerchantKey     string      `json:"merchant_key"` // Normalized merchant key for rules/caching
-	AmountCents     int64       `json:"amount_cents"`
-	CategoryID      string      `json:"category_id,omitempty"`
-	CategorySource  string      `json:"category_source,omitempty"` // "override", "rule", "transfer", "llm", ""
-	MatchedRuleID   string      `json:"matched_rule_id,omitempty"`
-	TransferPairID  string      `json:"transfer_pair_id,omitempty"`
-	Note            string      `json:"note,omitempty"`
-	Receipt         *ReceiptRef `json:"receipt,omitempty"` // v2 hook
+	ID             string      `json:"id"`
+	StatementID    string      `json:"statement_id"`
+	AccountSlug    string      `json:"account_slug"`
+	Date           string      `json:"date"` // YYYY-MM-DD (transaction date)
+	PostDate       string      `json:"post_date,omitempty"`
+	Description    string      `json:"description"`
+	MerchantKey    string      `json:"merchant_key"` // Normalized merchant key for rules/caching
+	AmountCents    int64       `json:"amount_cents"`
+	CategoryID     string      `json:"category_id,omitempty"`
+	CategorySource string      `json:"category_source,omitempty"` // "override", "rule", "transfer", "llm", ""
+	MatchedRuleID  string      `json:"matched_rule_id,omitempty"`
+	TransferPairID string      `json:"transfer_pair_id,omitempty"`
+	Note           string      `json:"note,omitempty"`
+	Receipt        *ReceiptRef `json:"receipt,omitempty"` // v2 hook
 }
 
 // StatementTotals holds the summary control figures printed on a monthly bank statement PDF.
@@ -98,6 +99,7 @@ type ReconciliationResult struct {
 	CreditDiffCents    int64  `json:"credit_diff_cents"`
 	BalanceDiffCents   int64  `json:"balance_diff_cents"`
 	Message            string `json:"message"`
+	Warning            string `json:"warning,omitempty"` // Passed, but something a human should double-check
 }
 
 // Statement is a parsed monthly bank statement stored at parsed/<account>/<YYYY-MM>.json.

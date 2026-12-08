@@ -1,5 +1,5 @@
 [Unit]
-Description=SpendBox Sync (rclone bisync with flock, sentinel, and status reporting)
+Description=SpendBox Sync (one-way Google Drive pull/file/push with flock, sentinel, and status reporting)
 After=network-online.target spendbox.service
 
 [Service]
@@ -8,6 +8,8 @@ User=spendbox
 Group=spendbox
 EnvironmentFile=-/etc/spendbox/env
 ExecStart=/usr/local/lib/spendbox/sync.sh
+TimeoutStartSec=45min
+UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict

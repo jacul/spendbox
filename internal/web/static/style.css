@@ -156,7 +156,7 @@ input[type="search"] { min-width: 240px; }
 .btn-danger { background: rgba(244, 63, 94, 0.14); color: #fb7185; border-color: rgba(244, 63, 94, 0.3); }
 
 .kpi-grid {
-  display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
   gap: 14px; margin-bottom: 18px;
 }
 .kpi-card {
@@ -164,7 +164,8 @@ input[type="search"] { min-width: 240px; }
   padding: 16px 18px;
 }
 .kpi-card.clickable { cursor: pointer; transition: border-color 0.15s; }
-.kpi-card.clickable:hover { border-color: var(--amber); }
+.kpi-card.clickable:hover { border-color: var(--accent); }
+#kpi-uncat-card:hover { border-color: var(--amber); }
 .kpi-label { font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
 .kpi-value { font-size: 1.65rem; font-weight: 700; margin: 6px 0 2px; font-variant-numeric: tabular-nums; }
 .kpi-sub { font-size: 0.82rem; color: var(--muted); }
@@ -255,3 +256,13 @@ input[type="search"] { min-width: 240px; }
 }
 .modal-card h3 { margin-top: 0; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 18px; }
+.header-actions { display: flex; align-items: center; gap: 10px; }
+.field-label {
+  display: flex; flex-direction: column; gap: 6px;
+  font-size: 0.84rem; color: var(--muted); margin-top: 12px;
+}
+.field-row { display: flex; gap: 12px; align-items: flex-end; }
+.color-input {
+  width: 54px; height: 35px; padding: 2px; border-radius: 7px;
+  background: var(--surface-2); border: 1px solid var(--border); cursor: pointer;
+}

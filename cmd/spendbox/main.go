@@ -1,22 +1,27 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
+	"gopkg.in/yaml.v3"
 	"spendbox/internal/auth"
 	"spendbox/internal/categorizer"
 	"spendbox/internal/config"
 	"spendbox/internal/ingest"
+	"spendbox/internal/llm"
 	"spendbox/internal/model"
 	"spendbox/internal/pdf"
 	"spendbox/internal/store"
@@ -40,16 +45,24 @@ func main() {
 		cmdServe(args)
 	case "scan":
 		cmdScan(args)
+	case "categorize":
+		cmdCategorize(args)
 	case "dry-run":
 		cmdDryRun(args)
+	case "learn-parser":
+		cmdLearnParser(args)
 	case "redact":
 		cmdRedact(args)
+	case "export-training-data":
+		cmdExportTrainingData(args)
 	case "update":
 		cmdUpdate(args)
 	case "apply-update":
 		cmdApplyUpdate(args)
 	case "rollback":
 		cmdRollback(args)
+	case "internal-update-op":
+		cmdInternalUpdateOp(args)
 	case "hash-password":
 		cmdHashPassword(args)
 	case "demo":
@@ -69,8 +82,11 @@ func printUsage() {
 Usage:
   spendbox serve        [-config path] [-data dir] [-listen addr]   Run Web UI + Inbox scanner
   spendbox scan         [-config path] [-data dir]                  Run one Inbox scan pass
-  spendbox dry-run      [-config path] [-data dir] <file.pdf>       Test parsing & reconciliation without modifying state
-  spendbox redact       [-pdftotext bin] <file.pdf>                 Output privacy-scrubbed layout text for parser development
+  spendbox categorize   [-config path] [-data dir] [-clear-llm]     Classify uncategorized merchants via local LLM
+  spendbox dry-run      [-config path] [-data dir] [-llm-url url] [-llm-model m] [-profile p] [-show-tx] <file.pdf>
+  spendbox learn-parser [-config path] [-data dir] [-llm-url url] [-llm-model m] [-save] <file.pdf> Synthesize & verify YAML parser via LLM
+  spendbox redact       [-scrub a,b] [-scrub-file path] [-max-tx N] <file.pdf> Output privacy-scrubbed layout text
+  spendbox export-training-data [-config path] [-data dir] -out <dir> [-holdout-months 2] Export verified JSONL for local LoRA
   spendbox update        [-config path] [-data dir] [-version vX.Y.Z] [-force] Human-triggered update
   spendbox apply-update  [-config path] [-data dir]                           Apply queued Web UI update (systemd)
   spendbox rollback      [-config path] [-data dir]                           Restore previous binary (.prev)
@@ -92,13 +108,43 @@ func loadRuntime(cfgPath, dataDir string) (*config.Config, *store.Store, *pdf.Re
 	if err != nil {
 		log.Fatalf("open store: %v", err)
 	}
-	reg, err := pdf.NewRegistry(cfg.ParserProfiles)
+	reg, err := pdf.NewRegistry(nil)
 	if err != nil {
 		log.Fatalf("init parser registry: %v", err)
+	}
+	// Load locally learned parser profiles (config/parsers.yaml) first, then explicit config.yaml profiles
+	// so admin-authored profiles in config.yaml always take precedence over auto-learned ones.
+	for _, pc := range st.Parsers() {
+		p, err := pdf.NewDeclarativeProfile(pc)
+		if err != nil {
+			log.Printf("warning: skipping invalid learned parser profile %q: %v", pc.Name, err)
+			continue
+		}
+		reg.Register(p)
+	}
+	for _, pc := range cfg.ParserProfiles {
+		p, err := pdf.NewDeclarativeProfile(pc)
+		if err != nil {
+			log.Fatalf("custom parser profile %q: %v", pc.Name, err)
+		}
+		reg.Register(p)
+	}
+	var llmClient *llm.Client
+	if cfg.LLM.Enabled() {
+		llmClient = llm.NewClient(cfg.LLM)
+		llmProf := llm.NewProfile(llmClient)
+		llmProf.SetProgressWriter(os.Stderr)
+		reg.Register(llmProf)
 	}
 	ing, err := ingest.New(cfg, st, reg)
 	if err != nil {
 		log.Fatalf("init ingester: %v", err)
+	}
+	if llmClient != nil {
+		ing.SetClassifier(llm.NewClassifier(llmClient))
+		if cfg.LLM.FallbackParse {
+			ing.SetSynthesizer(llm.NewSynthesizer(llmClient))
+		}
 	}
 	upd := updater.New(Version, cfg.Update, cfg.DataDir)
 	return cfg, st, reg, ing, upd
@@ -118,29 +164,29 @@ func cmdServe(args []string) {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	ing.SetBackgroundContext(ctx)
 
-	// Initial scan on startup
-	sum := ing.ScanOnce(ctx)
-	log.Printf("initial scan: scanned=%d ingested=%d needs_review=%d skipped=%d", sum.Scanned, sum.Ingested, sum.NeedsReview, sum.Skipped)
-
-	// Background Inbox scanner
-	if cfg.ScanIntervalSec > 0 {
-		go func() {
-			tk := time.NewTicker(time.Duration(cfg.ScanIntervalSec) * time.Second)
-			defer tk.Stop()
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case <-tk.C:
-					s := ing.ScanOnce(ctx)
-					if s.Ingested > 0 || s.NeedsReview > 0 {
-						log.Printf("inbox scan: ingested=%d needs_review=%d", s.Ingested, s.NeedsReview)
-					}
+	// Run initial scan + periodic Inbox scanner in the background so the Web UI and /healthz bind immediately.
+	go func() {
+		sum := ing.ScanOnce(ctx)
+		log.Printf("initial scan: scanned=%d ingested=%d needs_review=%d skipped=%d", sum.Scanned, sum.Ingested, sum.NeedsReview, sum.Skipped)
+		if cfg.ScanIntervalSec <= 0 {
+			return
+		}
+		tk := time.NewTicker(time.Duration(cfg.ScanIntervalSec) * time.Second)
+		defer tk.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tk.C:
+				s := ing.ScanOnce(ctx)
+				if s.Ingested > 0 || s.NeedsReview > 0 {
+					log.Printf("inbox scan: ingested=%d needs_review=%d", s.Ingested, s.NeedsReview)
 				}
 			}
-		}()
-	}
+		}
+	}()
 
 	// Periodic read-only GitHub release check (banner only — never auto-installs)
 	if cfg.Update.GitHubRepo != "" && cfg.Update.CheckInterval > 0 {
@@ -163,13 +209,19 @@ func cmdServe(args []string) {
 		PasswordHash:  os.Getenv("SPENDBOX_AUTH_HASH"),
 		InternalToken: os.Getenv("SPENDBOX_INTERNAL_TOKEN"),
 	}
-	if webOpts.PasswordHash == "" {
-		log.Printf("WARNING: SPENDBOX_AUTH_HASH is not set; Web UI authentication is disabled")
+	if strings.TrimSpace(webOpts.PasswordHash) == "" {
+		if !isLoopbackListen(cfg.ListenAddr) {
+			log.Fatalf("refusing to serve financial data without authentication on %s: set SPENDBOX_AUTH_HASH (spendbox hash-password) or listen on 127.0.0.1", cfg.ListenAddr)
+		}
+		log.Printf("WARNING: SPENDBOX_AUTH_HASH is not set; Web UI authentication is disabled (loopback only)")
 	}
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           web.New(Version, st, categorizer.New(), ing, upd, webOpts),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		// No WriteTimeout: POST /api/scan legitimately runs for minutes when the LLM fallback parses.
 	}
 	go func() {
 		<-ctx.Done()
@@ -197,43 +249,233 @@ func cmdScan(args []string) {
 	_ = enc.Encode(sum)
 }
 
+func cmdCategorize(args []string) {
+	fs := flag.NewFlagSet("categorize", flag.ExitOnError)
+	cfgPath := fs.String("config", "/etc/spendbox/config.yaml", "path to config.yaml")
+	dataDir := fs.String("data", "/data/finance", "data directory")
+	clearLLM := fs.Bool("clear-llm", false, "snapshot backup and remove all source=llm rules before classifying")
+	noClassify := fs.Bool("no-classify", false, "only clear source=llm rules without calling the LLM")
+	_ = fs.Parse(args)
+
+	cfg, st, _, ing, _ := loadRuntime(*cfgPath, *dataDir)
+	cleared := 0
+	if *clearLLM {
+		if _, err := st.CreateBackup("clear-llm-rules"); err != nil {
+			log.Fatalf("backup before clearing llm rules: %v", err)
+		}
+		var err error
+		cleared, err = st.ClearLLMRules()
+		if err != nil {
+			log.Fatalf("clear llm rules: %v", err)
+		}
+	}
+	evaluated, added := 0, 0
+	if !*noClassify && cfg.LLM.Enabled() {
+		var err error
+		evaluated, added, err = ing.AutoCategorizeUncategorized(context.Background())
+		if err != nil {
+			log.Fatalf("auto-categorize failed after %d rule(s): %v", added, err)
+		}
+	}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(map[string]int{
+		"cleared_llm_rules":   cleared,
+		"merchants_evaluated": evaluated,
+		"rules_added":         added,
+	})
+}
+
 func cmdDryRun(args []string) {
 	fs := flag.NewFlagSet("dry-run", flag.ExitOnError)
 	cfgPath := fs.String("config", "/etc/spendbox/config.yaml", "path to config.yaml")
-	dataDir := fs.String("data", "/data/finance", "data directory")
+	dataDir := fs.String("data", "", "data directory (defaults to /data/finance if present, else ephemeral temp dir)")
+	llmURL := fs.String("llm-url", "", "override local LLM OpenAI-compatible base URL (e.g. http://127.0.0.1:11434/v1)")
+	llmModel := fs.String("llm-model", "", "override local LLM model name (e.g. qwen3.5:9b)")
+	profile := fs.String("profile", "", "force parser profile (e.g. llm)")
+	think := fs.Bool("think", false, "enable model thinking on first pass")
+	showTx := fs.Bool("show-tx", false, "print extracted transactions locally for verification")
 	_ = fs.Parse(args)
 	if fs.NArg() < 1 {
-		log.Fatal("usage: spendbox dry-run [-config path] [-data dir] <file.pdf>")
+		log.Fatal("usage: spendbox dry-run [-config path] [-data dir] [-llm-url url] [-llm-model model] [-profile llm] [-show-tx] <file.pdf>")
 	}
-	_, _, _, ing, _ := loadRuntime(*cfgPath, *dataDir)
-	parsed, err := ing.DryRun(context.Background(), fs.Arg(0))
+	if *dataDir == "" {
+		if _, err := os.Stat("/data/finance"); err == nil {
+			*dataDir = "/data/finance"
+		} else {
+			tmpDir, err := os.MkdirTemp("", "spendbox-dryrun-*")
+			if err != nil {
+				log.Fatalf("create temp dry-run dir: %v", err)
+			}
+			defer os.RemoveAll(tmpDir)
+			*dataDir = tmpDir
+		}
+	}
+	if *llmURL != "" {
+		_ = os.Setenv("SPENDBOX_LLM_URL", *llmURL)
+	}
+	if *llmModel != "" {
+		_ = os.Setenv("SPENDBOX_LLM_MODEL", *llmModel)
+	}
+	cfg, st, reg, ing, _ := loadRuntime(*cfgPath, *dataDir)
+	if *think && cfg.LLM.Enabled() {
+		cfg.LLM.Think = true
+		client := llm.NewClient(cfg.LLM)
+		llmProf := llm.NewProfile(client)
+		llmProf.SetProgressWriter(os.Stderr)
+		reg.Register(llmProf)
+		ing, _ = ingest.New(cfg, st, reg)
+	}
+	start := time.Now()
+	parsed, err := ing.DryRunWithProfile(context.Background(), fs.Arg(0), *profile)
 	if err != nil {
 		log.Fatalf("dry-run failed: %v", err)
 	}
-	fmt.Printf("Account:        %s (%s)\n", parsed.Account.Name, parsed.Account.Slug)
+	elapsed := time.Since(start).Round(10 * time.Millisecond)
+	fmt.Printf("Account:        %s (%s, type=%s, last4=%s)\n", parsed.Account.Name, parsed.Account.Slug, parsed.Account.Type, parsed.Account.Last4)
 	fmt.Printf("Statement:      %s (closed %s)\n", parsed.StatementMonth, parsed.ClosingDate)
-	fmt.Printf("Transactions:   %d\n", len(parsed.Transactions))
+	fmt.Printf("Transactions:   %d (elapsed %s)\n", len(parsed.Transactions), elapsed)
 	fmt.Printf("Parsed Debits:  %s\n", pdf.FormatCents(parsed.Reconciliation.ParsedDebitsCents))
 	fmt.Printf("Parsed Credits: %s\n", pdf.FormatCents(parsed.Reconciliation.ParsedCreditsCents))
+	fmt.Printf("Control Totals: beg=%s end=%s debits=%s credits=%s\n",
+		fmtOptCents(parsed.Totals.BeginningBalanceCents),
+		fmtOptCents(parsed.Totals.EndingBalanceCents),
+		fmtOptCents(parsed.Totals.TotalDebitsCents),
+		fmtOptCents(parsed.Totals.TotalCreditsCents),
+	)
 	fmt.Printf("Reconciliation: passed=%v (%s)\n", parsed.Reconciliation.Passed, parsed.Reconciliation.Message)
+	if *showTx {
+		fmt.Println("\nTransactions:")
+		for _, tx := range parsed.Transactions {
+			fmt.Printf("  %s  %-48s  %12s\n", tx.Date, tx.Description, pdf.FormatSignedCents(tx.AmountCents))
+		}
+	}
 	if !parsed.Reconciliation.Passed {
 		os.Exit(1)
 	}
 }
 
+func cmdLearnParser(args []string) {
+	fs := flag.NewFlagSet("learn-parser", flag.ExitOnError)
+	cfgPath := fs.String("config", "/etc/spendbox/config.yaml", "path to config.yaml")
+	dataDir := fs.String("data", "", "data directory (defaults to /data/finance if present, else ephemeral temp dir)")
+	llmURL := fs.String("llm-url", "", "override local LLM OpenAI-compatible base URL")
+	llmModel := fs.String("llm-model", "", "override local LLM model name")
+	save := fs.Bool("save", false, "persist verified parser to config/parsers.yaml and bind account")
+	_ = fs.Parse(args)
+	if fs.NArg() < 1 {
+		log.Fatal("usage: spendbox learn-parser [-config path] [-data dir] [-llm-url url] [-llm-model m] [-save] <file.pdf>")
+	}
+	if *dataDir == "" {
+		if _, err := os.Stat("/data/finance"); err == nil {
+			*dataDir = "/data/finance"
+		} else {
+			tmpDir, err := os.MkdirTemp("", "spendbox-learn-*")
+			if err != nil {
+				log.Fatalf("create temp dir: %v", err)
+			}
+			defer os.RemoveAll(tmpDir)
+			*dataDir = tmpDir
+		}
+	}
+	if *llmURL != "" {
+		_ = os.Setenv("SPENDBOX_LLM_URL", *llmURL)
+	}
+	if *llmModel != "" {
+		_ = os.Setenv("SPENDBOX_LLM_MODEL", *llmModel)
+	}
+	cfg, st, reg, ing, _ := loadRuntime(*cfgPath, *dataDir)
+	if !cfg.LLM.Enabled() {
+		log.Fatal("local LLM not configured: set llm.base_url + llm.model or pass -llm-url and -llm-model")
+	}
+	if !cfg.LLM.FallbackParse {
+		cfg.LLM.FallbackParse = true
+		ing.SetSynthesizer(llm.NewSynthesizer(llm.NewClient(cfg.LLM)))
+		_ = st
+		_ = reg
+	}
+	start := time.Now()
+	pc, parsed, err := ing.LearnParserFromPDF(context.Background(), fs.Arg(0), *save)
+	if err != nil {
+		log.Fatalf("learn-parser failed: %v", err)
+	}
+	elapsed := time.Since(start).Round(10 * time.Millisecond)
+	fmt.Fprintf(os.Stderr, "Verified declarative parser %q (%d transactions, penny-exact) in %s (saved=%v)\n",
+		pc.Name, len(parsed.Transactions), elapsed, *save)
+	raw, _ := yaml.Marshal(pc)
+	fmt.Print(string(raw))
+}
+
+func fmtOptCents(p *int64) string {
+	if p == nil {
+		return "n/a"
+	}
+	return pdf.FormatCents(*p)
+}
+
 func cmdRedact(args []string) {
 	fs := flag.NewFlagSet("redact", flag.ExitOnError)
 	pdfBin := fs.String("pdftotext", "pdftotext", "path to pdftotext binary")
+	scrub := fs.String("scrub", "", "comma-separated personal terms to redact (name, address, account number, etc.)")
+	scrubFile := fs.String("scrub-file", "", "path to file containing one sensitive term per line to redact")
+	maxTx := fs.Int("max-tx", 0, "max transaction rows to keep per section (0 = keep all)")
 	_ = fs.Parse(args)
 	if fs.NArg() < 1 {
-		log.Fatal("usage: spendbox redact <file.pdf>")
+		log.Fatal("usage: spendbox redact [-scrub a,b] [-scrub-file path] [-max-tx N] <file.pdf>")
+	}
+	var terms []string
+	if *scrub != "" {
+		for _, part := range strings.Split(*scrub, ",") {
+			if t := strings.TrimSpace(part); t != "" {
+				terms = append(terms, t)
+			}
+		}
+	}
+	if *scrubFile != "" {
+		raw, err := os.ReadFile(*scrubFile)
+		if err != nil {
+			log.Fatalf("read scrub-file %s: %v", *scrubFile, err)
+		}
+		for _, line := range strings.Split(string(raw), "\n") {
+			t := strings.TrimSpace(line)
+			if t != "" && !strings.HasPrefix(t, "#") {
+				terms = append(terms, t)
+			}
+		}
 	}
 	ext := pdf.NewExtractor(*pdfBin)
 	layout, err := ext.ExtractLayout(context.Background(), fs.Arg(0))
 	if err != nil {
 		log.Fatalf("extract failed: %v", err)
 	}
-	fmt.Print(pdf.RedactLayout(layout))
+	fmt.Print(pdf.RedactLayoutWithOptions(layout, pdf.RedactOptions{
+		ScrubTerms:      terms,
+		MaxTxPerSection: *maxTx,
+	}))
+}
+
+func cmdExportTrainingData(args []string) {
+	fs := flag.NewFlagSet("export-training-data", flag.ExitOnError)
+	cfgPath := fs.String("config", "/etc/spendbox/config.yaml", "path to config.yaml")
+	dataDir := fs.String("data", "/data/finance", "data directory containing parsed/, raw/, config/, state/")
+	outDir := fs.String("out", "", "output directory for train.jsonl, valid.jsonl, and holdout-pdfs.txt")
+	holdout := fs.Int("holdout-months", 2, "newest N statement months reserved for validation & holdout eval")
+	_ = fs.Parse(args)
+	if *outDir == "" {
+		log.Fatal("usage: spendbox export-training-data [-data dir] -out <dir> [-holdout-months 2]")
+	}
+	cfg, st, _, _, _ := loadRuntime(*cfgPath, *dataDir)
+	sum, err := llm.ExportTrainingData(context.Background(), st, llm.TrainingExportOptions{
+		OutDir:        *outDir,
+		PDFToTextBin:  cfg.PDFToTextBin,
+		HoldoutMonths: *holdout,
+	})
+	if err != nil {
+		log.Fatalf("export-training-data failed: %v", err)
+	}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(sum)
 }
 
 func cmdUpdate(args []string) {
@@ -244,8 +486,8 @@ func cmdUpdate(args []string) {
 	force := fs.Bool("force", false, "allow re-installing or downgrading to an older version")
 	_ = fs.Parse(args)
 
-	_, st, _, _, upd := loadRuntime(*cfgPath, *dataDir)
-	if err := upd.ApplyUpdate(context.Background(), st, *ver, *force); err != nil {
+	upd := loadUpdaterOnly(*cfgPath, *dataDir)
+	if err := upd.ApplyUpdate(context.Background(), *ver, *force); err != nil {
 		log.Fatalf("update failed: %v", err)
 	}
 	fmt.Println("Update succeeded.")
@@ -253,13 +495,17 @@ func cmdUpdate(args []string) {
 
 func cmdHashPassword(args []string) {
 	var pw string
-	if len(args) > 0 {
+	if len(args) > 0 && args[0] != "-stdin" {
 		pw = args[0]
 	} else {
-		fmt.Fprint(os.Stderr, "Enter password (min 8 chars): ")
-		if _, err := fmt.Scanln(&pw); err != nil {
-			log.Fatalf("read password: %v", err)
+		if fi, err := os.Stdin.Stat(); err == nil && (fi.Mode()&os.ModeCharDevice) != 0 {
+			fmt.Fprint(os.Stderr, "Enter password (min 8 chars): ")
 		}
+		sc := bufio.NewScanner(os.Stdin)
+		if !sc.Scan() {
+			log.Fatalf("read password: %v", sc.Err())
+		}
+		pw = strings.TrimRight(sc.Text(), "\r\n")
 	}
 	hash, err := auth.HashPassword(pw)
 	if err != nil {
@@ -274,8 +520,9 @@ func cmdApplyUpdate(args []string) {
 	dataDir := fs.String("data", "/data/finance", "data directory")
 	_ = fs.Parse(args)
 
-	_, st, _, _, upd := loadRuntime(*cfgPath, *dataDir)
-	if err := upd.ApplyQueuedRequest(context.Background(), st); err != nil {
+	// Runs as root: load only config (root-owned), never the DataDir store/ingester.
+	upd := loadUpdaterOnly(*cfgPath, *dataDir)
+	if err := upd.ApplyQueuedRequest(context.Background()); err != nil {
 		log.Fatalf("apply-update failed: %v", err)
 	}
 	fmt.Println("Queued update applied successfully.")
@@ -287,11 +534,64 @@ func cmdRollback(args []string) {
 	dataDir := fs.String("data", "/data/finance", "data directory")
 	_ = fs.Parse(args)
 
-	_, _, _, _, upd := loadRuntime(*cfgPath, *dataDir)
+	upd := loadUpdaterOnly(*cfgPath, *dataDir)
 	if err := upd.Rollback(context.Background()); err != nil {
 		log.Fatalf("rollback failed: %v", err)
 	}
 	fmt.Println("Rollback completed.")
+}
+
+func loadUpdaterOnly(cfgPath, dataDir string) *updater.Manager {
+	cfg, err := config.Load(cfgPath, dataDir)
+	if err != nil {
+		log.Fatalf("load config: %v", err)
+	}
+	upd := updater.New(Version, cfg.Update, cfg.DataDir)
+	upd.SetMaxBackups(cfg.MaxBackups)
+	return upd
+}
+
+// cmdInternalUpdateOp performs DataDir operations on behalf of the root updater, re-executed with the
+// DataDir owner's uid/gid so root never touches files an unprivileged process could have tampered with.
+func cmdInternalUpdateOp(args []string) {
+	fs := flag.NewFlagSet("internal-update-op", flag.ExitOnError)
+	dataDir := fs.String("data", "/data/finance", "data directory")
+	maxBackups := fs.Int("max-backups", 10, "rolling backups to keep")
+	_ = fs.Parse(args)
+	if os.Geteuid() == 0 {
+		log.Fatal("internal-update-op must not run as root")
+	}
+	upd := updater.New(Version, config.UpdateConfig{}, *dataDir)
+	upd.SetMaxBackups(*maxBackups)
+	var err error
+	switch fs.Arg(0) {
+	case "status":
+		err = upd.WriteOpStateLocal(fs.Arg(1), fs.Arg(2))
+	case "take-request":
+		var v string
+		if v, err = upd.TakeRequestLocal(); err == nil {
+			fmt.Println(v)
+		}
+	case "backup":
+		err = upd.BackupLocal(fs.Arg(1))
+	default:
+		err = fmt.Errorf("unknown op %q", fs.Arg(0))
+	}
+	if err != nil {
+		log.Fatalf("internal-update-op %s: %v", fs.Arg(0), err)
+	}
+}
+
+func isLoopbackListen(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func cmdDemo(args []string) {
