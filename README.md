@@ -2,6 +2,46 @@
 
 Self-hosted, local-only PDF bank statement analyzer built as a single static Go binary for low-RAM Linux servers.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/overview-dark.png">
+  <img src="docs/images/overview-light.png" alt="SpendBox Overview: the sentence “You spent $4,055 in November, which is normal for you”, a chart of the spending by month, and a list of things to check.">
+</picture>
+
+All pictures show the invented data of `spendbox demo`.
+
+## What It Tells You
+The Overview answers four questions, in this order:
+
+1. **How much did you spend, and is it normal?** One sentence gives the answer. SpendBox compares each month, quarter, or year with your own earlier periods. The color shows the result before you read: blue is normal, orange is more than usual, and green is less.
+2. **What was different, and why?** Only the categories with a real change are at the top, with the merchants that caused it.
+3. **What needs a look?** Possible double charges, price changes, new and stopped repeating bills, and statements that SpendBox could not import.
+4. **How much did you keep?** Your income, divided into repeating bills, all other spending, and savings.
+
+<table>
+  <tr>
+    <td width="77%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/images/higher-month-dark.png">
+        <img src="docs/images/higher-month-light.png" alt="A month with more spending than usual, with an orange top area and the income chart.">
+      </picture>
+    </td>
+    <td width="23%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/images/phone-dark.png">
+        <img src="docs/images/phone-light.png" alt="A month with less spending than usual on a phone, with a green top area.">
+      </picture>
+    </td>
+  </tr>
+</table>
+
+The other pages:
+- **Transactions:** search, filter, and change the category of each transaction.
+- **To label:** the merchants without a category, with the largest amounts first. You can label them once or save a rule.
+- **Statements:** one square for each account and month shows if the totals agree with the bank.
+- **Rules:** the text rules that choose a category for each merchant.
+
+You can undo a new label or rule from the message that follows it. The pages have a light and a dark mode that follow your device, and a choice in the menu. They need Safari 17.5, Chrome 123, Firefox 120, or a later version.
+
 ## Key Features
 - **Zero cloud LLM exposure:** All PDF extraction, reconciliation, categorization, and analytics run locally.
 - **Replaceable sync inbox:** Watches a local synced folder (`/data/finance/sync/Inbox/`) fed by the bundled one-way Google Drive sync (`rclone`), Syncthing, or `rsync`, and auto-files verified PDFs into `Archive/<account>/<YYYY>/<YYYY-MM>_<account>.pdf` (or `NeedsReview/` on parse/checksum failure).
