@@ -138,6 +138,22 @@ func TestIncompleteMonthIsNotCompared(t *testing.T) {
 	}
 }
 
+func TestQuarterInProgressSaysWhichMonthIsMissing(t *testing.T) {
+	b := steadyYear()
+	for _, m := range []string{"2026-01", "2026-02"} {
+		b.add(m+"-02", "RENT", "home", -200000)
+		b.closing("card", monthStart(m).AddDate(0, 1, -1).Format(time.DateOnly))
+	}
+	b.closing("bank", "2025-11-30", "2025-12-31", "2026-01-31") // No statement for February yet
+	in := b.insights(GranularityQuarterly, "")
+	if in.Period != "2026-Q1" || in.Complete || !slices.Equal(in.Months, []string{"2026-01"}) {
+		t.Fatalf("got %s with months %v", in.Period, in.Months)
+	}
+	if in.MissingMonth != "2026-02" || len(in.Missing) != 1 || in.Missing[0] != (Coverage{"bank", "2026-01-31"}) {
+		t.Errorf("missing month is %q with %+v", in.MissingMonth, in.Missing)
+	}
+}
+
 func TestClosedAccountDoesNotHoldBackAMonth(t *testing.T) {
 	b := steadyYear()
 	b.closing("old-card", "2025-01-31", "2025-02-28", "2025-03-31")

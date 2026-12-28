@@ -21,7 +21,10 @@ type Insights struct {
 	Periods     []Point     `json:"periods"` // Oldest first
 	Months      []string    `json:"months"`  // Months of the period that count in the figures
 	Complete    bool        `json:"complete"`
-	Missing     []Coverage  `json:"missing"` // Accounts that make the last month of the period incomplete
+
+	// The last month of the period that has transactions but is not complete, and the accounts that cause this.
+	MissingMonth string     `json:"missing_month,omitempty"`
+	Missing      []Coverage `json:"missing"`
 
 	Spend     Figure `json:"spend"`
 	Income    Figure `json:"income"`
@@ -595,7 +598,7 @@ func ComputeInsights(txs []model.Transaction, categories []model.Category, state
 	}
 	for i := length - 1; i >= 0 && !res.Complete; i-- {
 		if m := addMonths(starts[period], i); !complete[m] && slices.Contains(l.months, m) {
-			res.Missing = cov.lacking(m)
+			res.MissingMonth, res.Missing = m, cov.lacking(m)
 			break
 		}
 	}

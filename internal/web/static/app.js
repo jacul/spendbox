@@ -691,17 +691,20 @@ function shownPeriod() {
 const monthLong = new Intl.DateTimeFormat("en-US", { month: "long" });
 const monthDate = (m) => new Date(+m.slice(0, 4), +m.slice(5, 7) - 1, 1);
 
-// "in November", "in Q3 2026", or "from January to November 2026". The year is clear for the newest year.
+// "in November", "in Q4 2026 so far", or "in 2025". Always names the period that the user selected.
 function periodPhrase(ins) {
-  const months = ins.months;
-  const first = months[0];
-  const last = months[months.length - 1];
-  const year = last.slice(0, 4);
-  const newestYear = ins.periods[ins.periods.length - 1].period.slice(0, 4);
-  if (ins.granularity === "monthly") return `in ${monthLong.format(monthDate(last))}${year === newestYear ? "" : " " + year}`;
-  if (ins.complete) return `in ${fmtPeriod(ins.period).replace(" ", "\u00a0")}`; // keeps "Q3 2026" on one line
-  if (first === last) return `in ${monthLong.format(monthDate(first))} ${year}`;
-  return `from ${monthLong.format(monthDate(first))} to ${monthLong.format(monthDate(last))} ${year}`;
+  const newest = ins.periods[ins.periods.length - 1].period;
+  const soFar = !ins.complete && ins.period === newest ? " so far" : "";
+  if (ins.granularity !== "monthly") return `in ${fmtPeriod(ins.period).replace(" ", "\u00a0")}${soFar}`; // keeps "Q3 2026" on one line
+  const year = ins.period.slice(0, 4);
+  return `in ${monthLong.format(monthDate(ins.period))}${year === newest.slice(0, 4) ? "" : " " + year}${soFar}`;
+}
+
+// "October", "October and November", or "January to November"
+function monthsText(months) {
+  const names = months.map((m) => monthLong.format(monthDate(m)));
+  const inOrder = months.every((m, i) => +m.slice(5) === +months[0].slice(5) + i);
+  return names.length > 2 && inOrder ? `${names[0]} to ${names[names.length - 1]}` : listText(names);
 }
 
 const isDifferent = (c) => ["higher", "lower", "occasional"].includes(c.status) && c.category_id !== "uncategorized";
@@ -719,7 +722,7 @@ function beforeText(ins) {
 function headline(ins) {
   const { cents, usual, status } = ins.spend;
   const start = `You spent ${fmtWhole(cents)} ${periodPhrase(ins)}`;
-  if (!usual) return `${start}${ins.granularity === "monthly" && !ins.complete ? " so far" : ""}.`;
+  if (!usual) return `${start}.`;
   const diff = fmtWhole(Math.abs(cents - usual.typical_cents));
   if (ins.granularity === "yearly") {
     const than = ins.complete ? `in ${+ins.period - 1}` : `in the ${beforeText(ins)}`;
@@ -752,13 +755,23 @@ function reason(ins) {
   return changes.length === 2 ? `The exceptions are ${names}.` : `The exception is ${names}.`;
 }
 
+// "first month" or "first 2 months" of a quarter in progress
+function quarterPart(ins) {
+  const fromStart = ins.months.every((m, i) => (+m.slice(5) - 1) % 3 === i);
+  return !fromStart ? "same part" : ins.months.length === 1 ? "first month" : `first ${ins.months.length} months`;
+}
+
+// Says which months a period in progress counts, and why the next month does not count yet.
 function partialNote(ins) {
   if (ins.complete) return "";
-  const until = ins.missing.map((m) => `${acctName(m.account_slug)} has statements to ${fmtDate(m.covered_to)}`);
+  const until = listText(ins.missing.map((m) => `${acctName(m.account_slug)} has statements to ${fmtDate(m.covered_to)}`));
   if (ins.granularity === "monthly") {
-    return until.length ? `This month is not complete: ${listText(until)}.` : "The statements do not cover all of this month.";
+    return until ? `This month is not complete: ${until}.` : "The statements do not cover all of this month.";
   }
-  return `Only complete months count here.${until.length ? ` ${listText(until)}.` : ""}`;
+  const month = ins.missing_month && monthLong.format(monthDate(ins.missing_month));
+  const why = month ? ` ${month} is not complete${until ? `: ${until}` : ""}.` : "";
+  const compare = ins.granularity === "quarterly" && ins.spend.usual ? `, and compares ${ins.months.length === 1 ? "it" : "them"} with the ${quarterPart(ins)} of earlier quarters` : "";
+  return `SpendBox counts ${ins.months.length === 1 ? "only " : ""}${monthsText(ins.months)}${compare}.${why}`;
 }
 
 function renderOverview() {
@@ -966,9 +979,13 @@ function keptText(p) {
   return kept < 0 ? `${fmtWhole(-kept)} over` : `kept ${fmtWhole(kept)}`;
 }
 
-function monthsText(months) {
-  const name = (m) => monthLong.format(monthDate(m));
-  return months.length === 1 ? name(months[0]) : `${name(months[0])} to ${name(months[months.length - 1])}`;
+// The months of an earlier period that the comparison uses, for example July for Q3 if this quarter has only October.
+function comparedMonths(ins, period) {
+  const quarter = /Q(\d)$/.exec(period);
+  return ins.months.map((m) => {
+    const month = quarter ? (quarter[1] - 1) * 3 + ((+m.slice(5) - 1) % 3) + 1 : +m.slice(5);
+    return `${period.slice(0, 4)}-${String(month).padStart(2, "0")}`;
+  });
 }
 
 // Rounds the axis step up to 1, 2, 2.5, or 5 times a power of ten.
@@ -1003,7 +1020,7 @@ function renderTrendChart() {
     ? `<span class="strip-key"><i class="key-income"></i>income <i class="key-bar"></i>spending</span><br>The space between the bar and the line is the money that you kept.`
     : band ? `<span class="strip-key"><i class="key-band"></i>usual range</span>, ${fmtWhole(band.low_cents)} to ${fmtWhole(band.high_cents)}, from ${periods.filter((p) => p.in_basis).length} earlier ${unit}s.` : "";
   const part = !withIncome && periods.some((p) => p.compared_cents);
-  if (part) $("trend-note").innerHTML += ` The bright part of an earlier bar is the same months as this ${unit}: ${esc(monthsText(ins.months))}.`;
+  if (part) $("trend-note").innerHTML += ` The bright part of an earlier bar is ${ins.granularity === "yearly" ? esc(monthsText(ins.months)) : `the ${quarterPart(ins)} of that quarter`}.`;
 
   const H = 210, padL = 46, padR = 4, padT = 18, padB = 40, minSlot = 9;
   const W = Math.max(box.clientWidth, padL + padR + periods.length * minSlot);
@@ -1092,7 +1109,7 @@ function renderTrendChart() {
     const title = document.createElement("div");
     title.className = "tip-title";
     title.textContent = fmtPeriod(p.period) + (p.complete ? "" : ", not complete");
-    tip.replaceChildren(title, row("Spent", fmtWhole(p.spend_cents)), ...(p.compared_cents ? [row(monthsText(ins.months), fmtWhole(p.compared_cents))] : []), row("Income", fmtWhole(p.income_cents)), row("Kept", fmtWhole(p.income_cents - p.spend_cents)));
+    tip.replaceChildren(title, row("Spent", fmtWhole(p.spend_cents)), ...(p.compared_cents ? [row(monthsText(comparedMonths(ins, p.period)), fmtWhole(p.compared_cents))] : []), row("Income", fmtWhole(p.income_cents)), row("Kept", fmtWhole(p.income_cents - p.spend_cents)));
     tip.classList.remove("hidden");
     const cx = padL + slotW * (i + 0.5) - scroll.scrollLeft;
     const right = cx + slotW / 2 + 8;
