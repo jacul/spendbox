@@ -168,6 +168,7 @@ func (s *Server) routes() {
 
 	s.mux.HandleFunc("GET /api/bootstrap", s.withAuth(s.handleBootstrap))
 	s.mux.HandleFunc("GET /api/summary", s.withAuth(s.handleSummary))
+	s.mux.HandleFunc("GET /api/insights", s.withAuth(s.handleInsights))
 	s.mux.HandleFunc("GET /api/transactions", s.withAuth(s.handleTransactions))
 	s.mux.HandleFunc("GET /api/statements", s.withAuth(s.handleStatements))
 	s.mux.HandleFunc("GET /api/needs-review", s.withAuth(s.handleNeedsReview))
@@ -366,7 +367,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		"csrf_token":   sess.CSRFToken,
 		"accounts":     s.store.Accounts(),
 		"categories":   s.store.Categories(),
-		"needs_review": len(s.store.NeedsReview()),
+		"needs_review": s.store.NeedsReview(),
 		"update":       s.updater.Status(),
 		"sync_status":  s.store.ReadSyncStatus(),
 	})
@@ -384,6 +385,13 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 	txs := s.projectedTransactions()
 	res := analytics.Compute(txs, s.store.Categories(), g, period, len(s.store.Statements()))
 	writeJSON(w, http.StatusOK, res)
+}
+
+// handleInsights compares one period with earlier ones. Without a period, it selects the latest complete one.
+func (s *Server) handleInsights(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	writeJSON(w, http.StatusOK, analytics.ComputeInsights(s.projectedTransactions(), s.store.Categories(), s.store.Statements(),
+		analytics.Granularity(q.Get("granularity")), q.Get("period")))
 }
 
 func (s *Server) handleTransactions(w http.ResponseWriter, r *http.Request) {

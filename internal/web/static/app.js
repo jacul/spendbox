@@ -11,6 +11,10 @@ const state = {
   granularity: "monthly",
   period: "all",
   summary: null,
+  insights: null,
+  trend: "spend", // Chart on the Overview: "spend" or "income"
+  needsReview: 0,
+  reviewItems: [], // Files that SpendBox did not import
   updateStatus: null,
   updatePollTimer: null,
   updatePollTarget: "",
@@ -36,12 +40,9 @@ const CAT_PALETTE = [
   "#ec4899", "#84cc16", "#f97316", "#6366f1", "#10b981", "#64748b",
 ];
 let catModalCallback = null;
+let newCategoryColor = CAT_PALETTE[0]; // SpendBox keeps a color for each category, but the pages do not use it.
 
 /* ---------- Formatting ---------- */
-
-function safeColor(c) {
-  return /^#[0-9a-fA-F]{6}$/.test(c || "") ? c : "#6366f1";
-}
 
 function esc(str) {
   return String(str ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -54,12 +55,37 @@ function fmtCents(cents, showPlus = false) {
   return formatted;
 }
 
+// Most amounts are costs, so only money that comes in has a sign.
+function fmtMoney(cents) {
+  return cents > 0 ? fmtCents(cents, true) : fmtCents(-cents);
+}
+
+// Whole dollars are enough for a comparison. Lists of transactions show the cents.
+function fmtWhole(cents, showSign = false) {
+  const n = Math.round(Math.abs(cents) / 100);
+  const sign = !n ? "" : cents < 0 ? "−" : showSign ? "+" : "";
+  return `${sign}$${n.toLocaleString("en-US")}`;
+}
+
+// "NETFLIX.COM" -> "Netflix.com". Bank text is hard to read in capitals. Short codes stay as they are.
+const CAPITALS = new Set(["AMC", "ATM", "BMW", "CVS", "HBO", "IKEA", "IRS", "KFC", "LLC", "NYC", "PG&E", "AT&T", "UPS", "USA", "USPS"]);
+function prettyMerchant(text) {
+  if (text.startsWith("CHECK $")) return `Check for ${text.slice(6)}`;
+  if (/[a-z]/.test(text)) return text;
+  const name = text.replace(/\s*\*\s*/g, " ").replace(/\s+(?=\S*\d)(?=\S*[A-Z])[A-Z0-9]{4,}$/, ""); // an order code, such as HMQX2
+  return name.split(/([ /])/).map((w) => (CAPITALS.has(w) || /\d/.test(w) || !/[AEIOUY]/.test(w) ? w
+    : w.toLowerCase().replace(/(^|[^a-z.'’])([a-z])/g, (_, before, c) => before + c.toUpperCase()))).join("");
+}
+
 function plural(n, one, many = one + "s") {
   return `${n.toLocaleString("en-US")} ${n === 1 ? one : many}`;
 }
 
 const dayFormat = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", year: "numeric" });
+const shortDay = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" });
 const monthFormat = new Intl.DateTimeFormat("en-US", { month: "short", year: "numeric" });
+
+const monthYearLong = new Intl.DateTimeFormat("en-US", { month: "long", year: "numeric" });
 
 // Dates come as YYYY-MM-DD without a time zone, so build them as local dates.
 function fmtDate(iso) {
@@ -67,22 +93,24 @@ function fmtDate(iso) {
   return m ? dayFormat.format(new Date(+m[1], +m[2] - 1, +m[3])) : iso || "";
 }
 
-// "2026-11" -> "Nov 2026", "2026-Q4" -> "Q4 2026", "2026" -> "2026"
-function fmtPeriod(p) {
+// "2026-11" -> "Nov 2026" or "November 2026", "2026-Q4" -> "Q4 2026", "2026" -> "2026"
+function fmtPeriod(p, long = false) {
   if (p === "all") return "All periods";
   const month = /^(\d{4})-(\d{2})$/.exec(p);
-  if (month) return monthFormat.format(new Date(+month[1], +month[2] - 1, 1));
+  if (month) return (long ? monthYearLong : monthFormat).format(new Date(+month[1], +month[2] - 1, 1));
   const quarter = /^(\d{4})-(Q\d)$/.exec(p);
   return quarter ? `${quarter[2]} ${quarter[1]}` : p;
 }
 
-// Finds the wider period that contains p, for example Nov 2026 -> Q4 2026. Returns "all" if there is none.
-function widenPeriod(p, granularity) {
-  const m = /^(\d{4})-(?:(\d{2})|(Q\d))$/.exec(p);
+// Finds the period of another type that belongs to p: Nov 2026 -> Q4 2026 -> 2026, and 2026 -> Dec 2026.
+// If that period has no data, loadSummary selects the default period.
+function convertPeriod(p, granularity) {
+  const m = /^(\d{4})(?:-(?:(\d{2})|Q(\d)))?$/.exec(p);
   if (!m) return "all";
+  const month = m[2] ? +m[2] : m[3] ? m[3] * 3 : 12; // the last month of the period
   if (granularity === "yearly") return m[1];
-  if (granularity === "quarterly") return m[3] ? p : `${m[1]}-Q${Math.ceil(+m[2] / 3)}`;
-  return m[2] ? p : "all";
+  if (granularity === "quarterly") return `${m[1]}-Q${Math.ceil(month / 3)}`;
+  return `${m[1]}-${String(month).padStart(2, "0")}`;
 }
 
 function catById(id) {
@@ -257,6 +285,7 @@ function go(changes = {}, opts = {}) {
 }
 
 const TAB_LOADERS = {
+  overview: () => loadInsights(),
   label: () => loadLabelQueue(),
   transactions: () => loadTransactions(),
   statements: () => loadStatements(),
@@ -292,17 +321,12 @@ function syncControls() {
   });
 
   const periods = state.summary?.available_periods || []; // newest first
-  document.querySelectorAll(".period-select").forEach((sel) => {
-    sel.innerHTML = `<option value="all">All periods</option>` +
-      periods.map((p) => `<option value="${esc(p)}">${esc(fmtPeriod(p))}</option>`).join("");
-    sel.value = state.period;
-  });
-  const i = periods.indexOf(state.period);
-  $("period-prev").disabled = !periods.length || i === periods.length - 1;
-  $("period-next").disabled = i <= 0;
+  $("tx-period").innerHTML = `<option value="all">All periods</option>` +
+    periods.map((p) => `<option value="${esc(p)}">${esc(fmtPeriod(p))}</option>`).join("");
+  $("tx-period").value = state.period;
 
   const f = state.txFilters;
-  $("tx-cat-filter").innerHTML = `<option value="all">All categories</option><option value="uncategorized">Uncategorized</option>` +
+  $("tx-cat-filter").innerHTML = `<option value="all">All categories</option><option value="uncategorized">No category</option>` +
     state.categories.map((c) => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join("");
   $("tx-acct-filter").innerHTML = `<option value="all">All accounts</option>` +
     state.accounts.map((a) => `<option value="${esc(a.slug)}">${esc(a.name)}</option>`).join("");
@@ -359,7 +383,7 @@ function openNewCategoryModal({ defaultKind = "expense", onCreated = null } = {}
   $("cat-name-input").value = "";
   $("cat-kind-input").value = defaultKind;
   const used = new Set(state.categories.map((c) => (c.color || "").toLowerCase()));
-  $("cat-color-input").value = CAT_PALETTE.find((c) => !used.has(c)) || CAT_PALETTE[state.categories.length % CAT_PALETTE.length];
+  newCategoryColor = CAT_PALETTE.find((c) => !used.has(c)) || CAT_PALETTE[state.categories.length % CAT_PALETTE.length];
   $("cat-form-error").classList.add("hidden");
   $("category-modal").showModal();
   $("cat-name-input").focus();
@@ -434,7 +458,7 @@ function startUpdatePolling(prevVersion, targetVersion) {
         return;
       }
       if (!resp.ok) {
-        document.getElementById("update-op-msg").textContent = " · Restarting SpendBox service…";
+        document.getElementById("update-op-msg").textContent = " Restarting SpendBox…";
         return;
       }
       const st = await resp.json();
@@ -472,7 +496,7 @@ function startUpdatePolling(prevVersion, targetVersion) {
       }
       renderUpdateBanner(st);
     } catch {
-      document.getElementById("update-op-msg").textContent = " · Restarting SpendBox service…";
+      document.getElementById("update-op-msg").textContent = " Restarting SpendBox…";
     }
   };
 
@@ -508,7 +532,7 @@ function renderUpdateBanner(u) {
     titleEl.textContent = "Updating SpendBox:";
     const target = u.latest_version || state.updatePollTarget;
     verEl.textContent = target && target !== u.current_version ? `${u.current_version} → ${target}` : u.current_version;
-    msgEl.textContent = u.last_op_message ? ` · ${u.last_op_message}` : " · In progress…";
+    msgEl.textContent = u.last_op_message ? ` ${u.last_op_message}` : " In progress…";
     btnTrigger.classList.remove("hidden");
     btnTrigger.disabled = true;
     btnTrigger.textContent = "Updating…";
@@ -525,7 +549,7 @@ function renderUpdateBanner(u) {
     banner.classList.add("is-error");
     titleEl.textContent = "Update failed:";
     verEl.textContent = u.latest_version && u.update_available ? `${u.current_version} → ${u.latest_version}` : u.current_version;
-    msgEl.textContent = u.last_op_message ? ` · ${u.last_op_message}` : " · Inspect journalctl -u spendbox-updater.service";
+    msgEl.textContent = u.last_op_message ? ` ${u.last_op_message}` : " Inspect journalctl -u spendbox-updater.service";
     btnTrigger.classList.toggle("hidden", !u.update_available);
     btnTrigger.disabled = false;
     btnTrigger.textContent = "Retry Update";
@@ -556,7 +580,7 @@ function renderUpdateBanner(u) {
     banner.classList.add("is-success");
     titleEl.textContent = "Update succeeded:";
     verEl.textContent = `Now running ${u.current_version}`;
-    msgEl.textContent = u.last_op_message ? ` · ${u.last_op_message}` : "";
+    msgEl.textContent = u.last_op_message ? ` ${u.last_op_message}` : "";
     btnTrigger.classList.add("hidden");
     btnReload.classList.toggle("hidden", !state.justUpdated);
     btnDismiss.classList.remove("hidden");
@@ -615,12 +639,18 @@ async function bootstrap() {
   state.categories = data.categories || [];
   $("version-tag").textContent = data.version;
   $("btn-logout").classList.toggle("hidden", !data.auth_enabled);
-  setBadge("badge-review", data.needs_review);
+  setNeedsReview(data.needs_review);
 
   fillCategorySelect($("rule-category"));
   renderUpdateBanner(data.update);
   renderSyncBanner(data.sync_status);
   await render();
+}
+
+function setNeedsReview(items) {
+  state.reviewItems = items;
+  state.needsReview = items.length;
+  setBadge("badge-review", items.length);
 }
 
 function setBadge(id, n) {
@@ -630,6 +660,7 @@ function setBadge(id, n) {
 
 /* ---------- Overview ---------- */
 
+// The summary gives the list of periods and the number of transactions without a category.
 async function loadSummary() {
   const q = new URLSearchParams({ granularity: state.granularity, period: state.period });
   const s = await fetchLatest("summary", `/api/summary?${q}`);
@@ -640,39 +671,304 @@ async function loadSummary() {
     return loadSummary();
   }
   state.summary = s;
+  // The count includes all periods, because the "To label" page shows all periods.
+  setBadge("badge-uncat", (s.periods || []).reduce((n, p) => n + p.uncategorized_count, 0));
+}
 
-  $("kpi-income").textContent = fmtCents(s.total_income_cents);
-  $("kpi-spend").textContent = fmtCents(s.total_spend_cents);
-  $("kpi-savings").textContent = fmtCents(s.net_savings_cents, true);
-  $("kpi-savings").className = "kpi-value " + (s.net_savings_cents >= 0 ? "positive" : "warn");
-  $("kpi-savings-rate").textContent = s.total_income_cents > 0 ? `${s.savings_rate_pct.toFixed(1)}% of income` : "No income in this period";
+// On the Overview, "all" means that the user did not choose a period. The server then selects the latest complete one.
+async function loadInsights() {
+  const q = new URLSearchParams({ granularity: state.granularity, period: state.period === "all" ? "" : state.period });
+  const data = await fetchLatest("insights", `/api/insights?${q}`);
+  if (!data) return;
+  state.insights = data;
+  renderOverview();
+}
 
-  const netExt = s.net_external_transfers_cents || 0;
-  const extIn = s.external_transfers_in_cents || 0;
-  const extOut = s.external_transfers_out_cents || 0;
-  $("kpi-ext-transfers").textContent = fmtCents(netExt, true);
-  $("kpi-ext-transfers").className = "kpi-value" + (netExt > 0 ? " positive" : "");
-  $("kpi-ext-transfers-sub").textContent = extIn || extOut
-    ? `${fmtCents(extIn)} in · ${fmtCents(extOut)} out`
-    : "No unpaired transfers";
+function shownPeriod() {
+  return state.period === "all" ? state.insights?.period || "all" : state.period;
+}
 
-  const all = state.period === "all";
-  $("kpi-period-label").textContent = all ? `All periods · ${plural(s.statement_count, "statement")}` : fmtPeriod(state.period);
-  $("kpi-tx-count").textContent = plural(s.transaction_count, "transaction");
-  $("cat-period").textContent = fmtPeriod(state.period);
+const monthLong = new Intl.DateTimeFormat("en-US", { month: "long" });
+const monthDate = (m) => new Date(+m.slice(0, 4), +m.slice(5, 7) - 1, 1);
 
-  // The badge counts all periods, because the Label Queue shows all periods.
-  const totalUncat = (s.periods || []).reduce((n, p) => n + p.uncategorized_count, 0);
-  setBadge("badge-uncat", totalUncat);
-  $("kpi-uncat").textContent = s.uncategorized_count.toLocaleString("en-US");
-  $("kpi-uncat").className = "kpi-value" + (s.uncategorized_count ? " warn" : "");
-  $("kpi-uncat-sub").textContent = !totalUncat ? "All transactions have a category"
-    : all ? "Open the Label Queue" : `${totalUncat.toLocaleString("en-US")} in all periods`;
+// "in November", "in Q3 2026", or "from January to November 2026". The year is clear for the newest year.
+function periodPhrase(ins) {
+  const months = ins.months;
+  const first = months[0];
+  const last = months[months.length - 1];
+  const year = last.slice(0, 4);
+  const newestYear = ins.periods[ins.periods.length - 1].period.slice(0, 4);
+  if (ins.granularity === "monthly") return `in ${monthLong.format(monthDate(last))}${year === newestYear ? "" : " " + year}`;
+  if (ins.complete) return `in ${fmtPeriod(ins.period).replace(" ", "\u00a0")}`; // keeps "Q3 2026" on one line
+  if (first === last) return `in ${monthLong.format(monthDate(first))} ${year}`;
+  return `from ${monthLong.format(monthDate(first))} to ${monthLong.format(monthDate(last))} ${year}`;
+}
 
-  if (state.tab === "overview") {
-    renderTrendChart(s.periods || []);
-    renderCategories(s.categories || []);
+const isDifferent = (c) => ["higher", "lower", "occasional"].includes(c.status) && c.category_id !== "uncategorized";
+const toneOf = (status) => (status === "higher" ? "is-more" : status === "lower" ? "is-less" : "");
+
+function listText(names) {
+  return names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+}
+
+// The earlier year, or the same part of it if this year is in progress.
+function beforeText(ins) {
+  return `${ins.complete ? "" : "same months of "}${+ins.period - 1}`;
+}
+
+function headline(ins) {
+  const { cents, usual, status } = ins.spend;
+  const start = `You spent ${fmtWhole(cents)} ${periodPhrase(ins)}`;
+  if (!usual) return `${start}${ins.granularity === "monthly" && !ins.complete ? " so far" : ""}.`;
+  const diff = fmtWhole(Math.abs(cents - usual.typical_cents));
+  if (ins.granularity === "yearly") {
+    const than = ins.complete ? `in ${+ins.period - 1}` : `in the ${beforeText(ins)}`;
+    if (status === "usual") return `${start}, about the same as ${than}.`;
+    return `${start}, ${diff} ${status === "lower" ? "less" : "more"} than ${than}.`;
   }
+  if (status === "usual") return `${start}, which is normal for you.`;
+  return `${start}, ${diff} ${status === "lower" ? "less" : "more"} than usual.`;
+}
+
+function reason(ins) {
+  const { cents, usual, status } = ins.spend;
+  if (!usual) {
+    if (!ins.complete) return "";
+    return ins.granularity === "monthly"
+      ? "SpendBox needs three complete months before this one to know what is usual for you."
+      : "There are not enough earlier periods for a comparison.";
+  }
+  const changes = ins.categories.filter(isDifferent);
+  const total = cents - usual.typical_cents;
+  const same = changes.filter((c) => Math.sign(c.diff_cents) === Math.sign(total));
+  if (status !== "usual") {
+    if (!same.length) return "No single category explains the difference.";
+    if (same[0].diff_cents / total >= 0.6) return `${same[0].name} explains most of the difference.`;
+    return `The largest ${same.length > 1 ? "differences are" : "difference is"} in ${listText(same.slice(0, 2).map((c) => c.name))}.`;
+  }
+  if (!changes.length) return "No category changed much.";
+  const names = listText(changes.slice(0, 2).map((c) => c.name));
+  if (changes.length > 2) return `There are ${changes.length} exceptions, mostly ${names}.`;
+  return changes.length === 2 ? `The exceptions are ${names}.` : `The exception is ${names}.`;
+}
+
+function partialNote(ins) {
+  if (ins.complete) return "";
+  const until = ins.missing.map((m) => `${acctName(m.account_slug)} has statements to ${fmtDate(m.covered_to)}`);
+  if (ins.granularity === "monthly") {
+    return until.length ? `This month is not complete: ${listText(until)}.` : "The statements do not cover all of this month.";
+  }
+  return `Only complete months count here.${until.length ? ` ${listText(until)}.` : ""}`;
+}
+
+function renderOverview() {
+  const ins = state.insights;
+  const has = Boolean(ins.period);
+  $("ov-empty").classList.toggle("hidden", has);
+  $("ov-body").classList.toggle("hidden", !has);
+  document.querySelector(".period-bar").classList.toggle("hidden", !has);
+  if (!has) return;
+
+  const periods = state.summary?.available_periods || []; // newest first
+  $("ov-period").innerHTML = periods.map((p) => `<option value="${esc(p)}">${esc(fmtPeriod(p, true))}</option>`).join("");
+  $("ov-period").value = ins.period;
+  const at = periods.indexOf(ins.period);
+  $("period-prev").disabled = at === periods.length - 1;
+  $("period-next").disabled = at <= 0;
+
+  $("ov-headline").textContent = headline(ins);
+  $("ov-why").textContent = reason(ins);
+  $("ov-why").classList.toggle("hidden", !reason(ins));
+  $("ov-partial").textContent = partialNote(ins);
+  $("ov-partial").classList.toggle("hidden", ins.complete);
+
+  renderTrendChart();
+  renderChanges(ins);
+  renderNotices(ins);
+  renderSplit(ins);
+}
+
+// Opens the transactions behind a number on the Overview.
+function openTransactions(filters, { allPeriods = false } = {}) {
+  go({ tab: "transactions", period: allPeriods ? "all" : state.insights.period, txSort: "newest", txFilters: { ...NO_FILTERS, ...filters } });
+}
+
+/* The strip shows the usual range as a band, the middle value as a line, and this period as a dot. */
+function strip(f) {
+  if (!f.usual) return `<span></span>`;
+  const { typical_cents: mid, low_cents: low, high_cents: high } = f.usual;
+  const min = Math.min(0, low, f.cents);
+  const max = Math.max(high, f.cents, 1);
+  const x = (v) => (6 + (120 * (v - min)) / (max - min)).toFixed(1);
+  const width = Math.max(2, x(high) - x(low));
+  return `<svg class="strip" viewBox="0 0 132 20" aria-hidden="true">
+    <line class="axis" x1="0" x2="132" y1="10" y2="10" />
+    ${high > low ? `<rect class="band" x="${x(low)}" y="4" width="${width}" height="12" rx="2" />` : ""}
+    <line class="mid" x1="${x(mid)}" x2="${x(mid)}" y1="4" y2="16" />
+    <circle class="dot ${toneOf(f.status)}" cx="${x(f.cents)}" cy="10" r="5.5" />
+  </svg>`;
+}
+
+function rangeText(f) {
+  if (!f.usual) return "";
+  if (state.insights.granularity === "yearly") return `last year ${fmtWhole(f.usual.typical_cents)}`;
+  const { low_cents: low, high_cents: high } = f.usual;
+  return fmtWhole(low) === fmtWhole(high) ? `usually ${fmtWhole(low)}` : `usually ${fmtWhole(low)} to ${fmtWhole(high)}`;
+}
+
+// A year has only one earlier year to compare with.
+const usualWord = () => (state.insights.granularity === "yearly" ? "last year" : "usually");
+
+function driverText(d) {
+  const name = prettyMerchant(d.merchant);
+  const twice = state.insights.notices.some((n) => n.kind === "duplicate" && n.merchant === d.merchant) ? ", possibly charged twice" : "";
+  const usually = usualWord();
+  if (!d.cents) return `Nothing at ${name}, ${usually} ${fmtWhole(d.usual_cents)}.`;
+  if (d.usual_cents) return `${name}: ${fmtWhole(d.cents)}, ${usually} ${fmtWhole(d.usual_cents)}${twice}.`;
+  if (!d.last_before) return `${name}: ${fmtWhole(d.cents)}, for the first time${twice}.`;
+  const [year, month] = d.last_before.split("-").map(Number);
+  const last = state.insights.months[0].split("-").map(Number);
+  if (last[0] * 12 + last[1] - (year * 12 + month) <= 3) return `${name}: ${fmtWhole(d.cents)}, not in most ${{ monthly: "months", quarterly: "quarters", yearly: "years" }[state.insights.granularity]}.`;
+  return `${name}: ${fmtWhole(d.cents)}, last time in ${monthFormat.format(monthDate(d.last_before))}.`;
+}
+
+function changeReason(c) {
+  if (c.drivers.length) return c.drivers.map(driverText).join(" ");
+  if (c.tx_count !== c.usual_tx_count) return `${plural(c.tx_count, "purchase")}, ${usualWord()} ${c.usual_tx_count}.`;
+  return `The same number of purchases, but other amounts.`;
+}
+
+function renderChanges(ins) {
+  const known = Boolean(ins.spend.usual);
+  const yearly = ins.granularity === "yearly";
+  const byAmount = (a, b) => b.cents - a.cents;
+  const changes = ins.categories.filter(isDifferent);
+  const others = ins.categories.filter((c) => !isDifferent(c)).sort(byAmount);
+  $("changes-title").textContent = known ? "What was different" : "Where it went";
+  $("changes-key").innerHTML = known && ins.categories.length
+    ? `<i class="${yearly ? "key-mid" : "key-band"}"></i>${yearly ? esc(beforeText(ins)) : "usual range"} <i class="key-dot"></i>${esc(ins.granularity === "monthly" ? "this month" : ins.granularity === "quarterly" ? "this quarter" : "this year")}` : "";
+
+  const plainRow = (c) => `<button type="button" class="row-link rest-row" data-cat="${esc(c.category_id)}" aria-label="${esc(`${c.name}: ${fmtCents(c.cents)}. ${rangeText(c)}`)}">
+      <span>${esc(c.name)}</span>${strip(c)}<span class="num">${fmtWhole(c.cents)}</span>
+    </button>`;
+
+  if (!known) {
+    $("changes-list").innerHTML = others.map(plainRow).join("");
+  } else if (!changes.length) {
+    $("changes-list").innerHTML = `<p class="notice-none">No category changed much.</p>`;
+  } else {
+    $("changes-list").innerHTML = changes.map((c) => `<button type="button" class="row-link change" data-cat="${esc(c.category_id)}">
+      <span><span class="change-name">${esc(c.name)}</span><span class="change-why">${esc(changeReason(c))}</span></span>
+      ${strip(c)}
+      <span class="num"><span class="change-sum">${fmtWhole(c.cents)}</span><span class="change-diff ${toneOf(c.status)}">${fmtWhole(c.diff_cents, true)}</span></span>
+    </button>`).join("");
+  }
+
+  $("rest").classList.toggle("hidden", !known || !others.length);
+  if (known) {
+    $("rest-title").textContent = `${plural(others.length, changes.length ? "other category" : "category", changes.length ? "other categories" : "categories")}${changes.length ? " without a large change" : ""}`;
+    $("rest-total").textContent = fmtWhole(others.reduce((n, c) => n + c.cents, 0));
+    $("rest-list").innerHTML = others.map(plainRow).join("");
+  }
+  document.querySelectorAll(".changes [data-cat]").forEach((row) => {
+    row.addEventListener("click", () => openTransactions({ category: row.dataset.cat }));
+  });
+}
+
+// Checks with one amount are one payee, but the bank text has only the check number.
+const searchText = (merchant) => (merchant.startsWith("CHECK $") ? "CHECK" : merchant);
+
+const NOTICE_LIMIT = 4;
+
+function noticeItems(ins) {
+  const day = (iso) => shortDay.format(new Date(iso + "T00:00:00"));
+  const show = (n, opts) => () => openTransactions({ q: searchText(n.merchant) }, opts);
+  const items = ins.notices.map((n) => {
+    const name = prettyMerchant(n.merchant);
+    const yearly = fmtWhole(Math.abs(n.cents - (n.before_cents || 0)) * 12);
+    switch (n.kind) {
+      case "duplicate":
+        return [`${name} charged you twice?`, `${fmtCents(n.cents)} on ${n.date === n.other_date ? `${day(n.date)}, two times` : `${day(n.date)} and again on ${day(n.other_date)}`}.`, show(n)];
+      case "price_change":
+        return [`${name} went ${n.cents > n.before_cents ? "up" : "down"} to ${fmtCents(n.cents)}`, `It was ${fmtCents(n.before_cents)}. That is ${yearly} ${n.cents > n.before_cents ? "more" : "less"} in a year.`, show(n, { allPeriods: true })];
+      case "new_repeating":
+        return [`${name} is a new repeating bill`, `About ${fmtCents(n.cents)} each month since ${monthLong.format(monthDate(n.date))}, or ${yearly} in a year.`, show(n, { allPeriods: true })];
+      case "stopped":
+        return [`No bill from ${name}`, `The last one was ${fmtCents(n.before_cents)} on ${day(n.date)}.`, show(n, { allPeriods: true })];
+      default:
+        return [`First purchase at ${name}`, `${fmtCents(n.cents)} from ${day(n.date)}.`, show(n)];
+    }
+  });
+  // Show a file only with the period that it belongs to. The newest period also shows files of an unknown or later month.
+  const newest = ins.period === state.summary?.available_periods?.[0];
+  const files = state.reviewItems.filter((it) => {
+    const own = it.statement_month && convertPeriod(it.statement_month, ins.granularity);
+    return own === ins.period || (newest && !(state.summary?.available_periods || []).includes(own));
+  });
+  if (files.length) {
+    const which = files.map((it) => [it.account_slug && acctName(it.account_slug), it.statement_month && fmtPeriod(it.statement_month, true)].filter(Boolean).join(", ") || it.filename);
+    items.unshift([`${plural(files.length, "statement")} not imported`, `${listText(which.slice(0, 2))}. SpendBox does not count ${files.length === 1 ? "it" : "them"} yet.`, () => go({ tab: "statements" })]);
+  }
+  if (ins.unlabeled_count) {
+    items.push([`${plural(ins.unlabeled_count, "transaction")} without a category`, `Together ${fmtWhole(ins.unlabeled_cents)}. Give them a category for a better comparison.`, () => go({ tab: "label" })]);
+  }
+  return items;
+}
+
+function renderNotices(ins, all = false) {
+  const items = noticeItems(ins);
+  const box = $("notice-list");
+  if (!items.length) {
+    box.innerHTML = `<p class="notice-none">Nothing. No new bills, price changes, or double charges.</p>`;
+    return;
+  }
+  const shown = all ? items : items.slice(0, NOTICE_LIMIT);
+  box.innerHTML = shown.map(([title, text]) => `<button type="button" class="row-link notice"><strong>${esc(title)}</strong><span>${esc(text)}</span></button>`).join("") +
+    (shown.length < items.length ? `<button type="button" class="btn btn-quiet notice-more">Show ${items.length - shown.length} more</button>` : "");
+  box.querySelectorAll(".notice").forEach((b, i) => b.addEventListener("click", items[i][2]));
+  box.querySelector(".notice-more")?.addEventListener("click", () => {
+    renderNotices(ins, true);
+    box.querySelectorAll(".notice")[NOTICE_LIMIT]?.focus();
+  });
+}
+
+// Divides the income into repeating bills, other spending, and the part that is left.
+function renderSplit(ins) {
+  const { income, kept, repeating, flexible } = ins;
+  const over = kept.cents < 0;
+  $("split-title").textContent = income.cents > 0 ? `Your ${fmtWhole(income.cents)} of income` : "No income in this period";
+  const usually = (f) => (!f.usual ? "" : ins.granularity === "yearly" ? ` ${fmtWhole(f.usual.typical_cents)} in the ${beforeText(ins)}.`.replace("in the 2", "in 2")
+    : ` Usually ${fmtWhole(f.usual.typical_cents)}.`);
+  const share = income.cents > 0 && !over ? `${Math.round((kept.cents * 100) / income.cents)}% of income.` : "";
+  const parts = [
+    [1, "Repeating bills", repeating, usually(repeating).trim()],
+    [2, "All other spending", flexible, `The part that is easier to change.${usually(flexible)}`],
+    over ? [0, "More than your income", { cents: -kept.cents }, kept.usual?.typical_cents > 0 && ins.granularity !== "yearly" ? `Usually you keep ${fmtWhole(kept.usual.typical_cents)}.` : ""] : [3, "Kept", kept, `${share}${usually(kept)}`.trim()],
+  ];
+  const bar = parts.filter(([n, , f]) => n && f.cents > 0);
+  let moved = "";
+  if (ins.external_out_cents || ins.external_in_cents) {
+    const out = ins.external_out_cents ? `${fmtWhole(ins.external_out_cents)} to` : "";
+    const into = ins.external_in_cents ? `${fmtWhole(ins.external_in_cents)} from` : "";
+    moved = `<p class="caption split-foot">You also moved ${[out, into].filter(Boolean).join(" and ")} accounts that are not in SpendBox. That is not spending.</p>`;
+  }
+  const bills = ins.bills.length ? `<details class="bills"><summary>Show ${plural(ins.bills.length, "bill")}</summary>${ins.bills.map((b, i) =>
+    `<button type="button" class="row-link bill" data-bill="${i}"><span>${esc(prettyMerchant(b.merchant))}</span><span class="num">${fmtWhole(b.cents)}</span></button>`).join("")}</details>` : "";
+  $("split-body").innerHTML = `<div class="split-bar" aria-hidden="true">${bar.map(([n, , f]) => `<span class="part-${n}" style="flex:${f.cents}"></span>`).join("")}</div>` +
+    parts.map(([n, name, f, text]) => `<div class="split-row"><i class="part-${n}"></i><span>${esc(name)}</span><strong class="num">${fmtWhole(f.cents)}</strong><span class="caption">${esc(text)}</span>${n === 1 ? bills : ""}</div>`).join("") + moved;
+  $("split-body").querySelectorAll("[data-bill]").forEach((b) => b.addEventListener("click", () => openTransactions({ q: searchText(ins.bills[+b.dataset.bill].merchant) })));
+}
+
+/* ---------- Chart ---------- */
+
+function keptText(p) {
+  const kept = p.income_cents - p.spend_cents;
+  return kept < 0 ? `${fmtWhole(-kept)} over` : `kept ${fmtWhole(kept)}`;
+}
+
+function monthsText(months) {
+  const name = (m) => monthLong.format(monthDate(m));
+  return months.length === 1 ? name(months[0]) : `${name(months[0])} to ${name(months[months.length - 1])}`;
 }
 
 // Rounds the axis step up to 1, 2, 2.5, or 5 times a power of ten.
@@ -689,81 +985,105 @@ function axisLabel(p) {
   return { text: monthFormat.format(new Date(+m[1], +m[2] - 1, 1)).split(" ")[0], year: m[1], pos: +m[2] - 1 };
 }
 
-// One bar for each period shows spending, and a short line shows income.
-// With this form, two or three years stay readable, because each period has only one bar.
-function renderTrendChart(periods) {
+// Each view answers one question. "spend": is this period normal? "income": did I save money?
+function renderTrendChart() {
+  const ins = state.insights;
   const box = $("trend-chart");
-  if (!periods.length) {
-    box.innerHTML = `<div class="empty">No statements yet. Put PDF statements in the sync/Inbox folder, then select <strong>Scan Inbox</strong>.</div>`;
-    return;
-  }
-  const H = 260, padL = 52, padR = 20, padT = 10, padB = 40, minSlot = 9;
+  const periods = ins.periods;
+  const withIncome = state.trend === "income";
+  const unit = { monthly: "month", quarterly: "quarter", yearly: "year" }[ins.granularity];
+  document.querySelectorAll("#trend-picker .seg").forEach((b) => {
+    b.classList.toggle("active", b.dataset.view === state.trend);
+    b.setAttribute("aria-pressed", String(b.dataset.view === state.trend));
+  });
+  const usual = ins.spend.usual;
+  const band = !withIncome && usual && ins.granularity !== "yearly" ? usual : null;
+  $("trend-title").textContent = withIncome ? `Income and spending by ${unit}` : `Spending by ${unit}`;
+  $("trend-note").innerHTML = withIncome
+    ? `<span class="strip-key"><i class="key-income"></i>income <i class="key-bar"></i>spending</span><br>The space between the bar and the line is the money that you kept.`
+    : band ? `<span class="strip-key"><i class="key-band"></i>usual range</span>, ${fmtWhole(band.low_cents)} to ${fmtWhole(band.high_cents)}, from ${periods.filter((p) => p.in_basis).length} earlier ${unit}s.` : "";
+  const part = !withIncome && periods.some((p) => p.compared_cents);
+  if (part) $("trend-note").innerHTML += ` The bright part of an earlier bar is the same months as this ${unit}: ${esc(monthsText(ins.months))}.`;
+
+  const H = 210, padL = 46, padR = 4, padT = 18, padB = 40, minSlot = 9;
   const W = Math.max(box.clientWidth, padL + padR + periods.length * minSlot);
   const chartW = W - padL - padR;
   const chartH = H - padT - padB;
-  const top = Math.max(100, ...periods.flatMap((p) => [p.income_cents, p.net_spend_cents])) / 100;
-  const step = niceStep(top / 3);
+  const top = Math.max(100, ...periods.flatMap((p) => [withIncome ? p.income_cents : 0, p.spend_cents]), band ? band.high_cents : 0) / 100;
+  const step = niceStep(top / 2);
   const ticks = [];
-  for (let v = 0; ; v += step) {
-    ticks.push(v);
-    if (v >= top) break;
-  }
-  const maxVal = ticks[ticks.length - 1] * 100;
+  for (let v = 0; v <= top; v += step) ticks.push(v);
+  const maxVal = Math.max(top, ticks[ticks.length - 1]) * 100;
   const y = (cents) => padT + chartH * (1 - Math.max(0, cents) / maxVal);
-  const slotW = chartW / periods.length;
-  const barW = Math.min(24, slotW * 0.55);
+  const slotW = Math.min(chartW / periods.length, 96);
+  const barW = Math.min(24, slotW * 0.6);
   const lineW = Math.min(slotW - 2, barW + 14);
 
   const grid = ticks.map((v) => `<line x1="${padL}" x2="${W - padR}" y1="${y(v * 100)}" y2="${y(v * 100)}" class="grid-line" />
-    <text x="${padL - 8}" y="${y(v * 100) + 4}" text-anchor="end">$${v && maxVal >= 1000000 ? (v / 1000).toLocaleString("en-US") + "k" : v.toLocaleString("en-US")}</text>`).join("");
+    <text x="0" y="${y(v * 100) + 4}">$${v && top >= 10000 ? (v / 1000).toLocaleString("en-US") + "k" : v.toLocaleString("en-US")}</text>`).join("");
 
   // Label regular positions in the year (for example Jan, Apr, Jul, Oct), and only as many as fit.
   const labels = periods.map((p) => axisLabel(p.period));
-  const every = { monthly: [1, 2, 3, 6, 12], quarterly: [1, 2, 4], yearly: [1, 2, 5, 10] }[state.granularity]
+  const every = { monthly: [1, 2, 3, 6, 12], quarterly: [1, 2, 4], yearly: [1, 2, 5, 10] }[ins.granularity]
     .find((n, i, all) => n * slotW >= 50 || i === all.length - 1);
-  const selected = periods.findIndex((p) => p.period === state.period);
-  const anchor = selected >= 0 ? selected : periods.length - 1; // The Tab key stops here.
-  const labeled = labels.map((l, i) => i === selected ||
-    (l.pos % every === 0 && (selected < 0 || Math.abs(i - selected) * slotW >= 44)));
+  const selected = periods.findIndex((p) => p.period === ins.period);
+  const labeled = labels.map((l, i) => i === selected || (l.pos % every === 0 && Math.abs(i - selected) * slotW >= 44));
   const firstLabeled = labeled.indexOf(true);
   const axisText = (i, cx) => {
     if (!labeled[i]) return "";
     const { text, year, pos } = labels[i];
-    const attrs = `x="${cx}" text-anchor="middle"${i === selected ? ` class="selected"` : ""}`;
+    const attrs = `x="${cx}" text-anchor="${cx > W - 18 ? "end" : "middle"}"${i === selected ? ` class="selected"` : ""}`;
     const showYear = year && (pos === 0 || i === firstLabeled || i === selected);
     return `<text ${attrs} y="${H - 22}">${esc(text)}</text>` + (showYear ? `<text ${attrs} y="${H - 7}">${esc(year)}</text>` : "");
   };
   const bar = (x, cents, cls) => {
     const h = padT + chartH - y(cents);
-    const r = Math.min(4, barW / 2, h);
-    return h > 0 ? `<path class="${cls}" d="M${x},${padT + chartH}v${-(h - r)}q0,${-r} ${r},${-r}h${barW - 2 * r}q${r},0 ${r},${r}v${h - r}z" />` : "";
+    const r = Math.min(3, barW / 2, h);
+    return h > 0 ? `<path class="bar ${cls}" d="M${x},${padT + chartH}v${-(h - r)}q0,${-r} ${r},${-r}h${barW - 2 * r}q${r},0 ${r},${r}v${h - r}z" />` : "";
   };
+
+  // The band covers the periods that define it, and the selected period, so that the comparison is visible.
+  let bandRect = "";
+  if (band) {
+    const from = periods.findIndex((p) => p.in_basis);
+    const x1 = padL + slotW * from;
+    const x2 = padL + slotW * (selected + 1);
+    const yHigh = y(band.high_cents);
+    const yLow = Math.max(yHigh + 2, y(band.low_cents));
+    bandRect = `<rect class="band" x="${x1}" y="${yHigh}" width="${x2 - x1}" height="${yLow - yHigh}" />` +
+      [yHigh, yLow].map((v) => `<line class="band-edge" x1="${x1}" x2="${x2}" y1="${v}" y2="${v}" />`).join("");
+  }
+
   const groups = periods.map((p, i) => {
     const cx = padL + slotW * (i + 0.5);
-    const label = `${fmtPeriod(p.period)}: income ${fmtCents(p.income_cents)}, net spending ${fmtCents(p.net_spend_cents)}, net savings ${fmtCents(p.net_savings_cents)}`;
-    const dim = selected >= 0 && selected !== i ? " dim" : "";
-    return `<g class="bar-group${dim}" data-i="${i}" role="button" tabindex="${i === anchor ? 0 : -1}" aria-pressed="${i === selected}" aria-label="${esc(label)}">
-      <rect class="hit" x="${cx - slotW / 2}" y="${padT}" width="${slotW}" height="${chartH + padB}" rx="4" />
-      ${bar(cx - barW / 2, p.net_spend_cents, "bar-spend")}
-      ${p.income_cents > 0 ? `<rect class="income-line" x="${cx - lineW / 2}" y="${y(p.income_cents) - 1.5}" width="${lineW}" height="3" rx="1.5" />` : ""}
+    const on = i === selected;
+    const cls = `bar-group${on ? " selected" : ""}${p.complete || p.period === ins.period ? "" : " partial"}`;
+    const label = `${fmtPeriod(p.period)}: spent ${fmtWhole(p.spend_cents)}, income ${fmtWhole(p.income_cents)}${p.complete ? "" : ", not complete"}`;
+    const half = withIncome ? 46 : 22;
+    const valueX = Math.max(padL + half, Math.min(cx, W - padR - half));
+    return `<g class="${cls}" data-i="${i}" role="button" tabindex="${on ? 0 : -1}" aria-pressed="${on}" aria-label="${esc(label)}">
+      <rect class="hit" x="${cx - slotW / 2}" y="${padT - 14}" width="${slotW}" height="${chartH + padB + 14}" rx="4" />
+      ${bar(cx - barW / 2, p.spend_cents, on && !withIncome ? toneOf(ins.spend.status) : part && p.compared_cents ? "is-rest" : "")}
+      ${part && p.compared_cents ? bar(cx - barW / 2, p.compared_cents, "") : ""}
+      ${withIncome && p.income_cents > 0 ? `<rect class="income-line" x="${cx - lineW / 2}" y="${y(p.income_cents) - 1.5}" width="${lineW}" height="3" rx="1.5" />` : ""}
+      ${on ? `<text class="selected value" x="${valueX}" y="${y(withIncome ? Math.max(p.income_cents, p.spend_cents) : p.spend_cents) - 7}" text-anchor="middle">${withIncome ? keptText(p) : fmtWhole(p.spend_cents)}</text>` : ""}
       ${axisText(i, cx)}
     </g>`;
   }).join("");
 
   const hadFocus = box.contains(document.activeElement);
-  box.innerHTML = `<div class="chart-scroll"><svg width="${W}" height="${H}" role="group" aria-label="Income and net spending by period">${grid}${groups}</svg></div><div class="chart-tip hidden"></div>`;
+  box.innerHTML = `<div class="chart-scroll"><svg width="${W}" height="${H}" role="group" aria-label="${esc($("trend-title").textContent)}">${grid}${groups}${bandRect}</svg></div><div class="chart-tip hidden"></div>`;
   const scroll = box.firstElementChild;
-  scroll.scrollLeft = padL + slotW * (anchor + 1) - scroll.clientWidth + padR;
+  scroll.scrollLeft = padL + slotW * (selected + 1) - scroll.clientWidth + padR;
 
   const nodes = [...box.querySelectorAll(".bar-group")];
   const tip = box.querySelector(".chart-tip");
   const showTip = (i) => {
     const p = periods[i];
-    const row = (name, value, cls = "") => {
+    const row = (name, value) => {
       const div = document.createElement("div");
       const label = document.createElement("span");
       label.textContent = name;
-      if (cls) label.className = "tip-key " + cls;
       const strong = document.createElement("strong");
       strong.textContent = value;
       div.append(label, strong);
@@ -771,16 +1091,8 @@ function renderTrendChart(periods) {
     };
     const title = document.createElement("div");
     title.className = "tip-title";
-    title.textContent = fmtPeriod(p.period);
-    const rows = [
-      row("Income", fmtCents(p.income_cents), "key-income"),
-      row("Net spending", fmtCents(p.net_spend_cents), "key-spend"),
-      row("Net savings", fmtCents(p.net_savings_cents, true)),
-    ];
-    if (p.external_transfers_in_cents || p.external_transfers_out_cents) {
-      rows.push(row("External transfers", fmtCents(p.net_external_transfers_cents, true)));
-    }
-    tip.replaceChildren(title, ...rows);
+    title.textContent = fmtPeriod(p.period) + (p.complete ? "" : ", not complete");
+    tip.replaceChildren(title, row("Spent", fmtWhole(p.spend_cents)), ...(p.compared_cents ? [row(monthsText(ins.months), fmtWhole(p.compared_cents))] : []), row("Income", fmtWhole(p.income_cents)), row("Kept", fmtWhole(p.income_cents - p.spend_cents)));
     tip.classList.remove("hidden");
     const cx = padL + slotW * (i + 0.5) - scroll.scrollLeft;
     const right = cx + slotW / 2 + 8;
@@ -788,12 +1100,12 @@ function renderTrendChart(periods) {
     tip.style.left = `${Math.max(0, Math.min(left, box.clientWidth - tip.offsetWidth))}px`;
   };
   const hideTip = () => tip.classList.add("hidden");
-  const pick = (i) => go({ period: state.period === periods[i].period ? "all" : periods[i].period });
+  const pick = (i) => go({ period: periods[i].period });
   nodes.forEach((g, i) => {
     g.addEventListener("click", () => pick(i));
-    g.addEventListener("pointerenter", () => showTip(i));
+    g.addEventListener("pointerenter", (e) => { if (e.pointerType !== "touch") showTip(i); });
     g.addEventListener("pointerleave", hideTip);
-    g.addEventListener("focus", () => showTip(i));
+    g.addEventListener("focus", () => { if (g.matches(":focus-visible")) showTip(i); });
     g.addEventListener("blur", hideTip);
     g.addEventListener("keydown", (e) => {
       const to = { ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0, End: nodes.length - 1 }[e.key];
@@ -808,30 +1120,7 @@ function renderTrendChart(periods) {
       }
     });
   });
-  if (hadFocus) nodes[anchor].focus({ preventScroll: true });
-}
-
-function renderCategories(cats) {
-  const box = $("category-breakdown");
-  if (!cats.length) {
-    box.innerHTML = `<div class="empty">No spending in this period.</div>`;
-    return;
-  }
-  const maxCents = Math.max(1, ...cats.map((c) => c.net_spend_cents));
-  box.innerHTML = cats.map((c) => {
-    const pct = Math.max(0, (c.net_spend_cents / maxCents) * 100);
-    const col = safeColor(c.color);
-    return `<button type="button" class="cat-row" data-cat="${esc(c.category_id)}">
-      <span class="cat-top">
-        <span class="cat-name"><span class="cat-dot" style="background:${col}"></span>${esc(c.name)} <span class="muted small">${plural(c.tx_count, "transaction")}</span></span>
-        <span class="num"><strong>${fmtCents(c.net_spend_cents)}</strong> <span class="muted small">${c.share_pct.toFixed(1)}%</span></span>
-      </span>
-      <span class="cat-bar-bg"><span class="cat-bar-fill" style="width:${pct.toFixed(1)}%;background:${col}"></span></span>
-    </button>`;
-  }).join("");
-  box.querySelectorAll(".cat-row").forEach((row) => {
-    row.addEventListener("click", () => go({ tab: "transactions", txFilters: { ...NO_FILTERS, category: row.dataset.cat } }));
-  });
+  if (hadFocus) nodes[selected]?.focus({ preventScroll: true });
 }
 
 /* ---------- Label queue ---------- */
@@ -866,40 +1155,56 @@ function draftFor(key) {
   return state.queueDrafts.get(key);
 }
 
+// Counts the merchants that hold most of the money, so that the user can stop after a few labels.
+function importantCount(groups) {
+  const total = groups.reduce((n, g) => n + Math.abs(g.total), 0);
+  let sum = 0;
+  const n = groups.findIndex((g) => (sum += Math.abs(g.total)) >= total * 0.8) + 1;
+  return { n, share: total ? Math.round((sum * 100) / total) : 0 };
+}
+
 function renderLabelQueue() {
-  const groups = state.queueGroups.sort(QUEUE_SORTS[$("queue-sort").value]);
+  const sort = $("queue-sort").value;
+  const groups = state.queueGroups.sort(QUEUE_SORTS[sort]);
   const count = groups.reduce((n, g) => n + g.txs.length, 0);
-  $("label-queue-count").textContent = groups.length
-    ? `${plural(count, "transaction")} from ${plural(groups.length, "merchant")}`
-    : "0 uncategorized";
   const list = $("label-queue-list");
+  $("queue-sort").parentElement.classList.toggle("hidden", !groups.length);
   if (!groups.length) {
-    list.innerHTML = `<div class="empty">All transactions have a category.</div>`;
+    $("queue-title").textContent = "Each transaction has a category";
+    $("queue-sub").textContent = "New merchants from future statements appear here.";
+    list.innerHTML = "";
     return;
   }
+  const top = importantCount([...groups].sort(QUEUE_SORTS.amount));
+  const split = sort === "amount" && top.n < groups.length ? top.n : 0;
+  $("queue-title").textContent = split
+    ? `Label ${top.n === 1 ? "one merchant" : `these ${top.n} merchants`} first`
+    : `${plural(groups.length, "merchant")} without a category`;
+  $("queue-sub").textContent = split
+    ? `They hold ${top.share}% of the money without a category. In total, ${plural(count, "transaction")} from ${plural(groups.length, "merchant")} ${count === 1 ? "has" : "have"} no category.`
+    : `${plural(count, "transaction")} in total. A saved rule also labels future statements.`;
 
   list.innerHTML = groups.map((g, i) => {
     const n = g.txs.length;
     const first = g.txs[0];
-    const dates = n === 1 || g.txs[n - 1].date === first.date ? fmtDate(first.date) : `${fmtDate(g.txs[n - 1].date)} – ${fmtDate(first.date)}`;
+    const dates = n === 1 || g.txs[n - 1].date === first.date ? fmtDate(first.date) : `${fmtDate(g.txs[n - 1].date)} to ${fmtDate(first.date)}`;
     const accounts = [...new Set(g.txs.map((tx) => acctName(tx.account_slug)))].join(", ");
     const check = isCheck(g.key);
-    return `<div class="queue-item" data-i="${i}" role="group" aria-label="${esc(g.key)}">
-      <div class="queue-info">
-        <div class="queue-desc">${esc(n === 1 ? first.description : g.key)}</div>
-        <div class="queue-meta">
-          <strong class="${g.total >= 0 ? "positive" : ""}">${fmtCents(g.total, true)}</strong>
-          ${n > 1 ? `<span>${plural(n, "transaction")}</span>` : ""}<span>${esc(dates)}</span><span>${esc(accounts)}</span>
-        </div>
+    const text = n === 1 ? first.description : g.key;
+    return `${split && i === split ? `<h3 class="queue-split">Smaller amounts</h3>` : ""}<div class="queue-item" data-i="${i}" role="group" aria-label="${esc(text)}">
+      <div>
+        <div class="queue-desc" title="${esc(text)}">${esc(prettyMerchant(text))}</div>
+        ${n > 1 ? "" : `<div class="caption">${esc(dates)}, ${esc(accounts)}</div>`}
       </div>
-      <div class="queue-controls">
-        <select class="cat-select q-cat" data-placeholder="Choose a category…" aria-label="Category for ${esc(g.key)}"></select>
-        ${check ? "" : `<button class="btn btn-primary btn-sm q-rule" disabled>Label &amp; save rule</button>`}
-        <button class="btn ${check ? "btn-primary" : "btn-ghost"} btn-sm q-once" disabled>${n > 1 ? `Label only these ${n}` : "Label once"}</button>
+      <div class="queue-sum num">${fmtMoney(g.total)}</div>
+      <select class="cat-select q-cat" data-placeholder="Choose a category…" aria-label="Category for ${esc(text)}"></select>
+      <div class="queue-actions hidden">
+        ${check ? `<span class="caption">Each check can have a different payee, so SpendBox does not save a rule.</span>`
+          : `<label class="caption">Rule: description contains <input class="input q-pattern" type="text" autocomplete="off"></label>`}
+        <button class="btn ${check ? "btn-primary" : ""} q-once">${n > 1 ? `Label only these ${n}` : "Label only this one"}</button>
+        ${check ? "" : `<button class="btn btn-primary q-rule">Label and save rule</button>`}
       </div>
-      ${check ? `<div class="queue-extra muted small">Each check can have a different payee, so SpendBox does not save a rule for it.</div>`
-        : `<label class="queue-extra muted small">Rule: description contains <input class="input q-pattern" type="text" autocomplete="off"></label>`}
-      ${n > 1 ? `<details class="queue-extra"><summary class="small">Label the ${n} transactions one at a time</summary><div class="queue-rows"></div></details>` : ""}
+      ${n > 1 ? `<details class="queue-extra"><summary title="Label the transactions one at a time">${plural(n, "transaction")}, ${esc(dates)}, ${esc(accounts)}</summary><div class="queue-rows"></div></details>` : ""}
     </div>`;
   }).join("");
 
@@ -914,7 +1219,7 @@ function bindQueueItem(item, g) {
   const rule = item.querySelector(".q-rule");
   const kind = g.total > 0 ? "income" : "expense";
   const updateButtons = () => {
-    once.disabled = !draft.cat;
+    item.querySelector(".queue-actions").classList.toggle("hidden", !draft.cat);
     if (rule) rule.disabled = !draft.cat || !draft.pattern.trim();
   };
 
@@ -927,7 +1232,7 @@ function bindQueueItem(item, g) {
   updateButtons();
 
   const label = async (body, message) => {
-    const at = [...item.parentElement.children].indexOf(item);
+    const at = +item.dataset.i;
     const res = await send("POST", "/api/label", { category_id: draft.cat, ...body });
     state.queueDrafts.delete(g.key);
     await refresh();
@@ -955,8 +1260,8 @@ function bindQueueItem(item, g) {
     if (!details.open || rows.childElementCount) return;
     rows.innerHTML = g.txs.map((tx) => `<div class="queue-row">
       <span>${esc(fmtDate(tx.date))}</span>
-      <span class="grow">${esc(tx.description)}</span>
-      <span class="num ${tx.amount_cents >= 0 ? "positive" : ""}">${fmtCents(tx.amount_cents, true)}</span>
+      <span class="grow">${esc(prettyMerchant(tx.description))}</span>
+      <span class="num">${fmtMoney(tx.amount_cents)}</span>
       <select class="cat-select" data-placeholder="Choose a category…" aria-label="Category for ${esc(tx.description)}, ${esc(fmtDate(tx.date))}"></select>
     </div>`).join("");
     rows.querySelectorAll("select").forEach((s, i) => {
@@ -977,13 +1282,13 @@ const TX_SORTS = {
   oldest: (a, b) => a.date.localeCompare(b.date),
   out: (a, b) => a.amount_cents - b.amount_cents || byNewest(a, b),
   in: (a, b) => b.amount_cents - a.amount_cents || byNewest(a, b),
-  name: (a, b) => a.description.localeCompare(b.description) || byNewest(a, b),
+  name: (a, b) => (a.merchant_key || a.description).localeCompare(b.merchant_key || b.description) || byNewest(a, b),
 };
 const SOURCE_LABELS = {
-  override: ["by you", "You chose this category"],
-  rule: ["by rule", "A rule chose this category"],
-  llm: ["by AI", "The local AI model chose this category"],
-  transfer: ["paired", "SpendBox found the same amount in another account"],
+  override: "You chose this category",
+  rule: "A rule chose this category",
+  llm: "The local AI model chose this category",
+  transfer: "SpendBox found the same amount in another account",
 };
 
 async function loadTransactions() {
@@ -994,36 +1299,76 @@ async function loadTransactions() {
   renderTransactions();
 }
 
+// Adds spending and income. Transfers between accounts are not spending.
+function cashflow(rows) {
+  const sum = { spent: 0, income: 0, moved: 0 };
+  for (const tx of rows) {
+    const kind = catById(tx.category_id)?.kind || "expense";
+    if (kind === "expense") sum.spent -= tx.amount_cents;
+    else if (kind === "income") sum.income += tx.amount_cents;
+    else sum.moved += 1;
+  }
+  return sum;
+}
+
+function cashflowText({ spent, income }) {
+  const parts = [];
+  if (spent) parts.push(spent > 0 ? `${fmtCents(spent)} spent` : `${fmtCents(-spent)} refunded`);
+  if (income) parts.push(`${fmtCents(income)} income`);
+  return parts;
+}
+
+function transactionsTitle() {
+  const f = state.txFilters;
+  const what = f.category === "uncategorized" ? "Transactions without a category" : f.category !== "all" ? catName(f.category) : f.q ? prettyMerchant(f.q) : "All transactions";
+  return `${what}${state.period === "all" ? "" : ` in ${fmtPeriod(state.period, true)}`}`;
+}
+
 function renderTransactions() {
   const rows = state.txRows.sort(TX_SORTS[state.txSort]);
-  const sum = (test) => rows.reduce((n, tx) => (test(tx.amount_cents) ? n + tx.amount_cents : n), 0);
-  const moneyIn = sum((c) => c > 0);
-  const moneyOut = sum((c) => c < 0);
+  $("tx-title").textContent = transactionsTitle();
+  const flow = cashflow(rows);
+  const parts = cashflowText(flow);
   $("tx-totals").textContent = [
-    plural(rows.length, "transaction"), `${fmtCents(moneyIn)} in`, `${fmtCents(-moneyOut)} out`, `${fmtCents(moneyIn + moneyOut, true)} total`,
-  ].join(" · ");
+    parts.join(" and "), `${parts.length ? "in " : ""}${plural(rows.length, "transaction")}`,
+  ].filter(Boolean).join(" ") + (flow.moved && parts.length ? `. ${plural(flow.moved, "transfer")} not counted.` : ".");
   $("tx-empty").classList.toggle("hidden", rows.length > 0);
+  document.querySelector(".tx-table").classList.toggle("hidden", !rows.length);
 
+  // With a date order, each month has a heading with its own sum.
+  const byDate = state.txSort === "newest" || state.txSort === "oldest";
+  const months = new Map();
+  if (byDate) {
+    for (const tx of rows) {
+      const m = tx.date.slice(0, 7);
+      if (!months.has(m)) months.set(m, []);
+      months.get(m).push(tx);
+    }
+  }
   const shown = rows.slice(0, state.txShown);
   const byId = new Map(rows.map((tx) => [tx.id, tx]));
   const tbody = $("tx-tbody");
-  tbody.innerHTML = shown.map((tx) => {
+  tbody.innerHTML = shown.map((tx, i) => {
     let note = "";
+    const transfer = catById(tx.category_id)?.kind === "transfer";
     if (tx.transfer_pair_id) {
       const pair = byId.get(tx.transfer_pair_id);
-      note = pair ? `Paired with ${acctName(pair.account_slug)}, ${fmtDate(pair.date)}` : "Paired transfer between your accounts";
-    } else if (catById(tx.category_id)?.kind === "transfer") {
+      note = pair ? `Paired with ${acctName(pair.account_slug)}, ${shortDay.format(new Date(pair.date + "T00:00:00"))}` : "Paired transfer between your accounts";
+    } else if (transfer) {
       note = "Transfer to or from an account that is not in SpendBox";
+    } else if (tx.category_source === "llm") {
+      note = "The local AI model chose the category";
     }
-    const [source, title] = SOURCE_LABELS[tx.category_source] || ["", ""];
-    return `<tr>
-      <td class="tx-date">${esc(fmtDate(tx.date))}</td>
-      <td class="tx-acct"><span class="pill">${esc(acctName(tx.account_slug))}</span></td>
-      <td class="tx-desc">${esc(tx.description)}${note ? `<div class="muted small">${esc(note)}</div>` : ""}</td>
-      <td class="tx-cat"><select class="cat-select" ${tx.category_id ? "" : `data-placeholder="Choose a category…"`} ${tx.category_source === "override" ? `data-auto="1"` : ""}
-        aria-label="Category for ${esc(tx.description)}, ${esc(fmtDate(tx.date))}"></select>
-        ${source ? `<span class="muted small" title="${esc(title)}">${esc(source)}</span>` : ""}</td>
-      <td class="tx-amt num ${tx.amount_cents >= 0 ? "positive" : ""}">${fmtCents(tx.amount_cents, true)}</td>
+    const month = tx.date.slice(0, 7);
+    const heading = months.size > 1 && month !== shown[i - 1]?.date.slice(0, 7)
+      ? `<tr class="month"><td colspan="5">${esc(fmtPeriod(month, true))}<span>${esc(cashflowText(cashflow(months.get(month))).join(", "))}</span></td></tr>` : "";
+    return `${heading}<tr class="${transfer ? "is-transfer" : ""}">
+      <td class="tx-date">${esc(months.size ? shortDay.format(new Date(tx.date + "T00:00:00")) : fmtDate(tx.date))}</td>
+      <td class="tx-desc" title="${esc(tx.description)}">${esc(prettyMerchant(tx.merchant_key || tx.description))}${note ? `<div class="caption">${esc(note)}</div>` : ""}</td>
+      <td class="tx-cat"><select class="cat-select ${tx.category_id ? "" : "unset"}" ${tx.category_id ? "" : `data-placeholder="Choose a category…"`} ${tx.category_source === "override" ? `data-auto="1"` : ""}
+        title="${esc(SOURCE_LABELS[tx.category_source] || "")}" aria-label="Category for ${esc(tx.description)}, ${esc(fmtDate(tx.date))}"></select></td>
+      <td class="tx-acct">${esc(acctName(tx.account_slug))}</td>
+      <td class="tx-amt num ${tx.amount_cents > 0 && !transfer ? "tx-in" : ""}">${fmtMoney(tx.amount_cents)}</td>
     </tr>`;
   }).join("");
   tbody.querySelectorAll(".cat-select").forEach((sel, i) => {
@@ -1071,7 +1416,7 @@ async function labelOne(tx, categoryId) {
       },
     });
   }
-  toast(`${tx.description} is now ${catName(categoryId)}`, { actions });
+  toast(`${prettyMerchant(tx.merchant_key || tx.description)} is now ${catName(categoryId)}`, { actions });
 }
 
 function otherChanges(n) {
@@ -1080,42 +1425,107 @@ function otherChanges(n) {
 
 /* ---------- Statements ---------- */
 
+// Says in plain words why SpendBox did not import a file. The full message is in the tooltip.
+function reviewReason(it) {
+  const r = it.reconciliation;
+  const part = (what, read, diff) => `SpendBox read ${fmtCents(read)} of ${what}, but the bank printed ${fmtCents(read - diff)}. ${fmtCents(Math.abs(diff))} is ${diff < 0 ? "missing" : "too much"}.`;
+  const parts = [];
+  if (r?.debit_diff_cents) parts.push(part("charges", r.parsed_debits_cents, r.debit_diff_cents));
+  if (r?.credit_diff_cents) parts.push(part("payments and credits", r.parsed_credits_cents, r.credit_diff_cents));
+  if (!parts.length && r?.balance_diff_cents) parts.push(`The balance at the end differs by ${fmtCents(Math.abs(r.balance_diff_cents))} from the balance that the bank printed.`);
+  return parts.join(" ") || it.reason;
+}
+
 async function loadStatements() {
-  const [stmts, rev] = await Promise.all([api("/api/statements"), api("/api/needs-review")]);
-  setBadge("badge-review", rev.items.length);
+  const [data, rev] = await Promise.all([api("/api/statements"), api("/api/needs-review")]);
+  setNeedsReview(rev.items);
   $("needs-review-card").classList.toggle("hidden", !rev.items.length);
   const revList = $("needs-review-list");
-  revList.innerHTML = rev.items.map((it) => `
-    <div class="review-item">
+  revList.innerHTML = rev.items.map((it) => `<div class="review-item">
       <div>
-        <strong>${esc(it.filename)}</strong>
-        ${it.account_slug ? `<span class="pill">${esc(acctName(it.account_slug))}</span>` : ""}
-        <div class="small warn">${esc(it.reason)}</div>
+        <strong>${esc([it.account_slug && acctName(it.account_slug), it.statement_month && fmtPeriod(it.statement_month, true)].filter(Boolean).join(", ") || it.filename)}</strong>
+        <div>${esc(reviewReason(it))}</div>
+        <div class="caption" title="${esc(it.reason)}">File: ${esc(it.filename)}</div>
       </div>
-      <button class="btn btn-ghost btn-sm dismiss-rev" data-sha="${esc(it.sha256)}">Dismiss</button>
-    </div>
-  `).join("");
+      <button class="btn dismiss-rev" data-sha="${esc(it.sha256)}">Remove from this list</button>
+    </div>`).join("");
   revList.querySelectorAll(".dismiss-rev").forEach((btn) => {
     btn.addEventListener("click", () => attempt(async () => {
       await send("POST", "/api/needs-review/dismiss", { sha256: btn.dataset.sha });
       await refresh();
-      toast("Dismissed. You can put this PDF in the Inbox folder again.");
+      toast("Removed. To try again, put the PDF in the inbox folder.");
     }, btn));
   });
+  renderStatements(data.statements || []);
+}
 
-  $("stmt-tbody").innerHTML = stmts.statements.map((st) => {
+const needsCheck = (st) => !st.reconciliation.passed || Boolean(st.reconciliation.warning);
+
+function renderStatements(statements) {
+  const gaps = renderCoverage(statements);
+  const bad = statements.filter(needsCheck).length;
+  const problems = [
+    state.needsReview && `${plural(state.needsReview, "statement")} not imported`,
+    bad && `${plural(bad, "statement")} to check`,
+    gaps && `${plural(gaps, "statement")} missing`,
+  ].filter(Boolean);
+  $("stmt-title").textContent = problems.length ? listText(problems)
+    : statements.length ? `All ${statements.length} statements are complete` : "No statements yet";
+  $("stmt-sub").textContent = !statements.length ? "Put PDF statements in the sync/Inbox folder. Then scan the inbox."
+    : `The rows of ${bad ? `${statements.length - bad} of ${statements.length}` : `${problems.length ? "the other" : "all"} ${statements.length}`} statements agree with the totals that the bank printed.`;
+
+  $("stmt-tbody").innerHTML = statements.map((st) => {
     const r = st.reconciliation;
     return `<tr>
-      <td><strong>${esc(fmtPeriod(st.statement_month))}</strong></td>
-      <td><span class="pill">${esc(acctName(st.account_slug))}</span></td>
+      <td>${esc(fmtPeriod(st.statement_month))}</td>
+      <td>${esc(acctName(st.account_slug))}</td>
       <td>${esc(fmtDate(st.closing_date))}</td>
       <td class="num">${(st.transactions || []).length}</td>
       <td class="num">${fmtCents(r.parsed_debits_cents)}</td>
-      <td class="num positive">${fmtCents(r.parsed_credits_cents)}</td>
-      <td><span class="pill ${r.passed && !r.warning ? "pill-ok" : "pill-warn"}" title="${esc(r.message)}">${r.passed ? (r.warning ? "Check this" : "Exact match") : "Failed"}</span>
-        ${r.warning || !r.passed ? `<div class="small warn">${esc(r.warning || r.message)}</div>` : ""}</td>
+      <td class="num">${fmtCents(r.parsed_credits_cents)}</td>
+      <td title="${esc(r.message)}">${needsCheck(st) ? `<span class="stmt-bad">${esc(r.warning || r.message)}</span>` : "Agree"}</td>
     </tr>`;
-  }).join("") || `<tr><td colspan="7" class="empty">No statements yet.</td></tr>`;
+  }).join("");
+}
+
+// Draws one square for each month and account, and returns the number of months without a statement.
+function renderCoverage(statements) {
+  const box = $("stmt-grid");
+  if (!statements.length) {
+    box.innerHTML = "";
+    return 0;
+  }
+  const byAccount = new Map();
+  for (const st of statements) {
+    if (!byAccount.has(st.account_slug)) byAccount.set(st.account_slug, new Map());
+    byAccount.get(st.account_slug).set(st.statement_month, st);
+  }
+  const months = statements.map((st) => st.statement_month).sort();
+  const years = [];
+  for (let y = +months[0].slice(0, 4); y <= +months[months.length - 1].slice(0, 4); y++) years.push(y);
+  let gaps = 0;
+  const rows = [...byAccount].map(([slug, have]) => {
+    const own = [...have.keys()].sort();
+    const missing = [];
+    const cells = years.map((y) => `<div class="cover-cells">${Array.from({ length: 12 }, (_, i) => {
+      const m = `${y}-${String(i + 1).padStart(2, "0")}`;
+      const st = have.get(m);
+      const failed = !st && state.reviewItems.some((it) => it.account_slug === slug && it.statement_month === m);
+      const gap = !st && !failed && m > own[0] && m < own[own.length - 1];
+      if (gap) missing.push(fmtPeriod(m));
+      const text = st ? (needsCheck(st) ? "check the totals" : "totals agree") : failed ? "not imported" : gap ? "no statement" : "";
+      return `<span class="cell ${st ? (needsCheck(st) ? "check" : "") : failed ? "check" : gap ? "gap" : "none"}"${text ? ` title="${esc(`${fmtPeriod(m)}: ${text}`)}"` : ""}></span>`;
+    }).join("")}</div>`).join("");
+    gaps += missing.length;
+    return `<div class="cover-name">${esc(acctName(slug))}<span class="sr-only">: ${plural(own.length, "statement")}${missing.length ? `, missing ${esc(missing.join(", "))}` : ", none missing"}</span></div>${cells}`;
+  }).join("");
+  const bad = statements.some(needsCheck) || state.reviewItems.some((it) => it.account_slug && it.statement_month);
+  box.innerHTML = `<div class="cover" style="grid-template-columns: auto repeat(${years.length}, max-content)">
+      <span></span>${years.map((y) => `<span class="cover-year">${y}</span>`).join("")}${rows}</div>
+    <p class="caption cover-key"><span><i class="cell"></i>Totals agree</span>${bad ? `<span><i class="cell check"></i>Not imported, or needs a check</span>` : ""}${gaps ? `<span><i class="cell gap"></i>No statement</span>` : ""}<span>One square for each month, January to December</span></p>`;
+  // The newest months are the interesting ones on a narrow screen.
+  box.firstElementChild.scrollLeft = box.firstElementChild.scrollWidth;
+  return gaps;
 }
 
 /* ---------- Rules ---------- */
@@ -1146,10 +1556,10 @@ function renderRules() {
       r.account ? `${acctName(r.account)} only` : "",
     ].filter(Boolean);
     return `<tr>
-      <td><code>${esc(r.pattern)}</code>${limits.map((l) => ` <span class="pill">${esc(l)}</span>`).join("")}</td>
-      <td><span class="cat-name"><span class="cat-dot" style="background:${safeColor(catById(r.category_id)?.color)}"></span>${esc(catName(r.category_id))}</span></td>
-      <td class="rule-source muted">${esc(RULE_SOURCES[r.source] || r.source)}</td>
-      <td class="num"><button class="btn btn-ghost btn-sm del-rule" data-id="${esc(r.id)}" aria-label="Delete rule ${esc(r.pattern)}">Delete</button></td>
+      <td><code>${esc(r.pattern)}</code>${limits.map((l) => ` <span class="rule-limit">${esc(l)}</span>`).join("")}</td>
+      <td>${esc(catName(r.category_id))}</td>
+      <td class="rule-source">${esc(RULE_SOURCES[r.source] || r.source)}</td>
+      <td class="num"><button class="btn btn-quiet del-rule" data-id="${esc(r.id)}" aria-label="Delete rule ${esc(r.pattern)}">Delete</button></td>
     </tr>`;
   }).join("");
   tbody.querySelectorAll(".del-rule").forEach((btn, i) => {
@@ -1173,29 +1583,30 @@ $("nav-tabs").addEventListener("click", (e) => {
 });
 
 document.querySelectorAll("#granularity-picker .seg").forEach((btn) => {
-  btn.addEventListener("click", () => go({ granularity: btn.dataset.g, period: widenPeriod(state.period, btn.dataset.g) }));
+  btn.addEventListener("click", () => {
+    if (btn.dataset.g !== state.granularity) go({ granularity: btn.dataset.g, period: convertPeriod(shownPeriod(), btn.dataset.g) });
+  });
 });
-document.querySelectorAll(".period-select").forEach((sel) => {
-  sel.addEventListener("change", () => go({ period: sel.value }));
+document.querySelectorAll("#trend-picker .seg").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    state.trend = btn.dataset.view;
+    renderTrendChart();
+  });
 });
+$("ov-period").addEventListener("change", (e) => go({ period: e.target.value }));
+$("tx-period").addEventListener("change", (e) => go({ period: e.target.value }));
 function stepPeriod(delta) {
   const periods = state.summary?.available_periods || []; // newest first
-  const next = periods[state.period === "all" ? 0 : periods.indexOf(state.period) + delta];
+  const next = periods[periods.indexOf(shownPeriod()) + delta];
   if (next) go({ period: next });
 }
 $("period-prev").addEventListener("click", () => stepPeriod(1));
 $("period-next").addEventListener("click", () => stepPeriod(-1));
 
-$("kpi-uncat-card").addEventListener("click", () => go({ tab: "label" }));
-$("kpi-ext-transfers-card").addEventListener("click", () => {
-  const category = state.categories.find((c) => c.kind === "transfer")?.id || "transfer";
-  go({ tab: "transactions", txFilters: { ...NO_FILTERS, category } });
-});
-
 let chartWidth = 0;
 new ResizeObserver(([entry]) => {
   const width = Math.round(entry.contentRect.width);
-  if (width && width !== chartWidth && state.summary) renderTrendChart(state.summary.periods || []);
+  if (width && width !== chartWidth && state.insights?.period) renderTrendChart();
   chartWidth = width;
 }).observe($("trend-chart"));
 
@@ -1236,9 +1647,6 @@ $("rule-form").addEventListener("submit", (e) => {
   }, e.submitter);
 });
 
-$("btn-new-category").addEventListener("click", () => {
-  openNewCategoryModal({ onCreated: (cat) => toast(`Category “${cat.name}” created`) });
-});
 $("cat-modal-cancel").addEventListener("click", () => $("category-modal").close());
 $("category-modal").addEventListener("close", () => { catModalCallback = null; });
 $("category-form").addEventListener("submit", async (e) => {
@@ -1247,7 +1655,7 @@ $("category-form").addEventListener("submit", async (e) => {
   errEl.classList.add("hidden");
   try {
     const res = await send("POST", "/api/categories", {
-      name: $("cat-name-input").value.trim(), kind: $("cat-kind-input").value, color: $("cat-color-input").value,
+      name: $("cat-name-input").value.trim(), kind: $("cat-kind-input").value, color: newCategoryColor,
     });
     state.categories.push(res.category);
     document.querySelectorAll(".cat-select").forEach((sel) => fillCategorySelect(sel));
@@ -1261,19 +1669,18 @@ $("category-form").addEventListener("submit", async (e) => {
   }
 });
 
-$("btn-scan").addEventListener("click", (e) => {
-  const btn = e.currentTarget;
+document.querySelectorAll(".btn-scan").forEach((btn) => btn.addEventListener("click", () => {
   btn.textContent = "Scanning…";
   attempt(async () => {
     const res = await send("POST", "/api/scan");
     await bootstrap();
     const parts = [`${plural(res.ingested, "new statement")}`];
-    if (res.needs_review) parts.push(`${plural(res.needs_review, "file")} to review`);
+    if (res.needs_review) parts.push(`${plural(res.needs_review, "file")} not imported`);
     toast(`Scan complete: ${parts.join(", ")}`, {
-      actions: res.needs_review ? [{ label: "Review", run: () => go({ tab: "statements" }) }] : [],
+      actions: res.needs_review ? [{ label: "Show", run: () => go({ tab: "statements" }) }] : [],
     });
-  }, btn).finally(() => { btn.textContent = "Scan Inbox"; });
-});
+  }, btn).finally(() => { btn.textContent = "Scan inbox"; });
+}));
 
 const menu = $("more-menu");
 document.addEventListener("click", (e) => {

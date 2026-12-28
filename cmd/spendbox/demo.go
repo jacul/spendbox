@@ -156,7 +156,18 @@ func demoCardRows(rng *rand.Rand, month time.Time, balance int64) []demoRow {
 	if month.Year() >= 2026 {
 		streaming = 1799
 	}
+	if month.Year() == 2026 && month.Month() >= time.November {
+		streaming = 1999
+	}
 	rows = append(rows, demoRow{26, "SPOTIFY USA", 1600}, demoRow{9, "NETFLIX.COM", streaming}, demoRow{5, "PLANET FITNESS", 2499})
+
+	// The last months show the notices on the Overview: a new bill, a higher price, and a double charge.
+	if !month.Before(time.Date(2026, time.September, 1, 0, 0, 0, 0, time.UTC)) {
+		rows = append(rows, demoRow{19, "DISNEY PLUS", 1199})
+	}
+	if month.Equal(time.Date(2026, time.November, 1, 0, 0, 0, 0, time.UTC)) {
+		rows = append(rows, demoRow{14, "TICKETMASTER", 8640}, demoRow{15, "TICKETMASTER", 8640})
+	}
 
 	m := month.Month()
 	switch m {
