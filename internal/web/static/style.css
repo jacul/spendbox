@@ -1,35 +1,50 @@
-/* Each color has one job. Blue is spending, green is money that stays, orange is more than usual, pink is a problem.
+/* Each color has one job. Blue is spending, green is money that stays, orange is more than usual, red is a problem.
    The category icons have their own softer colors. */
 :root {
-  --ground: #171b21;
-  --raised: #232931;
-  --line: #363e48;
-  --text: #f3f4f1;
-  --text-2: #b9c0c8;
-  --text-3: #929ba6;
+  /* light-dark(light mode, dark mode). The page follows the device, or the choice in the menu. */
+  color-scheme: light dark;
 
-  --spend: #5b9bf0;
-  --spend-dim: #46699c;
-  --spend-deep: #3565ba;
-  --spend-text: #8bbcf7;
-  --keep: #3dae84;
-  --keep-dim: #2f7f62;
-  --keep-text: #5cc7a0;
-  --more: #d9772a;
-  --more-text: #f0944a;
-  --bad: #f27d8c;
+  --ground: light-dark(#f7f9fc, #171b21);
+  --raised: light-dark(#ffffff, #232931);
+  --sunken: light-dark(#e6ebf2, #232931); /* quiet areas without a border */
+  --line: light-dark(#d3dae4, #363e48);
+  --text: light-dark(#18202c, #f3f4f1);
+  --text-2: light-dark(#465160, #b9c0c8);
+  --text-3: light-dark(#5c6776, #929ba6);
 
+  --spend: light-dark(#2b6cd4, #5b9bf0);
+  --spend-dim: light-dark(#6a92cf, #46699c);
+  --spend-deep: light-dark(#1f4c9c, #3565ba);
+  --spend-soft: light-dark(#4a86e4, #5b9bf0); /* next to --spend-deep */
+  --spend-text: light-dark(#1f57b0, #8bbcf7);
+  --spend-tint: light-dark(#dce8fb, rgba(91, 155, 240, 0.2));
+  --keep: light-dark(#218c66, #3dae84);
+  --keep-dim: light-dark(#4a9b7d, #2f7f62);
+  --keep-text: light-dark(#14704e, #5cc7a0);
+  --keep-tint: light-dark(#d6f0e4, rgba(61, 174, 132, 0.2));
+  --more: light-dark(#c85f14, #d9772a);
+  --more-text: light-dark(#a8480c, #f0944a);
+  --more-tint: light-dark(#fbe5d3, rgba(217, 119, 42, 0.22));
+  --bad: light-dark(#c02c4a, #f27d8c);
+  --bad-tint: light-dark(#fbdfe4, rgba(242, 125, 140, 0.18));
+
+  /* The top area has the same strong colors in both modes. */
   --hero-usual: #2257a5;
   --hero-more: #a4470f;
   --hero-less: #1a6a50;
   --hero-unknown: #3b4654;
 
-  --band: rgba(139, 188, 247, 0.16);
+  --band: light-dark(rgba(43, 108, 212, 0.17), rgba(139, 188, 247, 0.16));
   --button: #2f6bd0;
-  --focus: #b5d6ff;
+  --button-hover: light-dark(#2459b4, #3370d6);
+  --chosen: light-dark(#d9e6fa, rgba(91, 155, 240, 0.24));
+  --chosen-text: light-dark(#1b4c99, #cfe3fd);
+  --focus: light-dark(#1f57b0, #b5d6ff);
+  --shadow: 0 10px 28px light-dark(rgba(24, 40, 72, 0.18), rgba(0, 0, 0, 0.35));
   --control: 6px;
-  color-scheme: dark;
 }
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
 
 * { box-sizing: border-box; }
 body {
@@ -79,7 +94,7 @@ input[type="search"] { flex: 1 1 200px; max-width: 320px; min-width: 0; }
 
 .segmented { display: inline-flex; gap: 2px; padding: 2px; border: 1px solid var(--line); border-radius: 8px; }
 .seg { min-height: 30px; padding: 3px 12px; background: transparent; border: 0; border-radius: var(--control); font-size: 0.9333rem; color: var(--text-2); cursor: pointer; }
-.seg.active { background: rgba(91, 155, 240, 0.24); color: #cfe3fd; font-weight: 500; }
+.seg.active { background: var(--chosen); color: var(--chosen-text); font-weight: 500; }
 .segmented-small .seg { min-height: 26px; padding: 1px 10px; font-size: 0.8667rem; }
 
 .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 20px; }
@@ -88,11 +103,11 @@ input[type="search"] { flex: 1 1 200px; max-width: 320px; min-width: 0; }
 
 @media (hover: hover) and (pointer: fine) {
   .btn:hover:not(:disabled) { border-color: var(--text-3); }
-  .btn-primary:hover:not(:disabled) { background: #3a78e0; border-color: #3a78e0; }
-  .btn-quiet:hover:not(:disabled) { background: var(--raised); border-color: transparent; color: var(--text); }
+  .btn-primary:hover:not(:disabled) { background: var(--button-hover); border-color: var(--button-hover); }
+  .btn-quiet:hover:not(:disabled) { background: var(--sunken); border-color: transparent; color: var(--text); }
   .seg:hover { color: var(--text); }
   .tab:hover { color: var(--text); }
-  .row-link:hover { background: var(--raised); }
+  .row-link:hover { background: var(--sunken); }
 }
 
 /* ---------- Header ---------- */
@@ -114,11 +129,16 @@ input[type="search"] { flex: 1 1 200px; max-width: 320px; min-width: 0; }
 .menu summary { list-style: none; }
 .menu summary::-webkit-details-marker { display: none; }
 .menu-list {
-  position: absolute; right: 0; top: calc(100% + 6px); min-width: 190px; padding: 6px; display: flex; flex-direction: column;
-  background: var(--raised); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+  position: absolute; right: 0; top: calc(100% + 6px); min-width: 232px; padding: 6px; display: flex; flex-direction: column;
+  background: var(--raised); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow);
 }
 .menu-list button { padding: 9px 10px; background: transparent; border: 0; border-radius: var(--control); text-align: left; cursor: pointer; }
 .menu-list button:hover { background: var(--line); }
+.menu-choice { margin: 6px 0; padding: 10px 10px 12px; border-block: 1px solid var(--line); }
+.menu-choice > span { display: block; margin-bottom: 6px; font-size: 0.8667rem; color: var(--text-2); }
+.menu-choice .segmented { display: flex; }
+.menu-list .seg { flex: 1; padding: 3px 10px; border-radius: var(--control); text-align: center; }
+.menu-list .seg.active, .menu-list .seg.active:hover { background: var(--chosen); }
 .menu-note { padding: 8px 10px 4px; font-size: 0.8rem; color: var(--text-3); }
 
 .sync-banner, .update-banner { padding: 9px 32px; background: var(--raised); border-bottom: 1px solid var(--line); font-size: 0.9333rem; }
@@ -139,20 +159,23 @@ input[type="search"] { flex: 1 1 200px; max-width: 320px; min-width: 0; }
 
 .icon {
   display: inline-grid; place-items: center; flex: none; width: 34px; height: 34px; border-radius: 10px;
-  background: oklch(0.33 0.055 var(--hue)); color: oklch(0.82 0.105 var(--hue)); font-size: 0.8667rem; font-weight: 600;
+  background: light-dark(oklch(0.925 0.045 var(--hue)), oklch(0.33 0.055 var(--hue)));
+  color: light-dark(oklch(0.44 0.115 var(--hue)), oklch(0.82 0.105 var(--hue)));
+  font-size: 0.8667rem; font-weight: 600;
 }
 .icon svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
-.icon-plain { background: var(--raised); color: var(--text-2); }
+.icon-plain { background: var(--sunken); color: var(--text-2); }
 .icon-none { background: none; border: 1.5px dashed var(--text-3); color: var(--text-2); }
-.icon-spend { background: rgba(91, 155, 240, 0.2); color: var(--spend-text); }
-.icon-more { background: rgba(217, 119, 42, 0.22); color: var(--more-text); }
-.icon-less { background: rgba(61, 174, 132, 0.2); color: var(--keep-text); }
-.icon-bad { background: rgba(242, 125, 140, 0.18); color: var(--bad); }
+.icon-spend { background: var(--spend-tint); color: var(--spend-text); }
+.icon-more { background: var(--more-tint); color: var(--more-text); }
+.icon-less { background: var(--keep-tint); color: var(--keep-text); }
+.icon-bad { background: var(--bad-tint); color: var(--bad); }
 
 /* ---------- Overview ---------- */
 
-/* A field of color across the full window. It is the only large area of color, so that the state is clear at once. */
-.hero { margin: -24px 0 8px; padding: 20px 0 40px; border-image: conic-gradient(var(--tone) 0 0) fill 0 / 0 / 0 100vw; }
+/* A field of color across the full window. It is the only large area of color, so that the state is clear at once.
+   The field is always dark, so its controls use the dark values in both modes. */
+.hero { color-scheme: dark; color: var(--text); margin: -24px 0 8px; padding: 20px 0 40px; border-image: conic-gradient(var(--tone) 0 0) fill 0 / 0 / 0 100vw; }
 .hero, .hero[data-tone="usual"] { --tone: var(--hero-usual); --on-tone: #d5e4fa; }
 .hero[data-tone="is-more"] { --tone: var(--hero-more); --on-tone: #ffe2cd; }
 .hero[data-tone="is-less"] { --tone: var(--hero-less); --on-tone: #d2f2e4; }
@@ -245,7 +268,7 @@ input[type="search"] { flex: 1 1 200px; max-width: 320px; min-width: 0; }
 .split-over { height: 5px; margin: -4px 0 10px auto; border-radius: 3px; background: var(--more); }
 .part-0 { background: var(--more); }
 .part-1 { background: var(--spend-deep); }
-.part-2 { background: var(--spend); }
+.part-2 { background: var(--spend-soft); }
 .part-3 { background: var(--keep); }
 .split-foot { margin-top: 12px; }
 .bills { grid-column: 2 / -1; font-size: 0.9333rem; color: var(--text-2); }
@@ -275,11 +298,11 @@ input[type="search"] { flex: 1 1 200px; max-width: 320px; min-width: 0; }
 .bar-group.selected .bar.is-more, .bar-group.selected .bar.is-over { fill: var(--more); }
 .bar-group.partial .bar, .bar.is-rest { opacity: 0.45; }
 .hit { fill: transparent; }
-.bar-group:hover .hit { fill: rgba(240, 238, 232, 0.05); }
-.bar-group:focus-visible .hit { fill: rgba(240, 238, 232, 0.05); stroke: var(--focus); stroke-width: 2; }
+.bar-group:hover .hit { fill: color-mix(in srgb, var(--text) 5%, transparent); }
+.bar-group:focus-visible .hit { fill: color-mix(in srgb, var(--text) 5%, transparent); stroke: var(--focus); stroke-width: 2; }
 .chart-tip {
   position: absolute; top: 0; z-index: 5; min-width: 170px; padding: 9px 12px; pointer-events: none; font-size: 0.8667rem;
-  background: var(--raised); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+  background: var(--raised); border: 1px solid var(--line); border-radius: 8px; box-shadow: var(--shadow);
 }
 .chart-tip > div { display: flex; justify-content: space-between; gap: 20px; }
 .chart-tip span { color: var(--text-2); }
@@ -297,7 +320,7 @@ input[type="search"] { flex: 1 1 200px; max-width: 320px; min-width: 0; }
 .data-table .num + :not(.num) { padding-left: 24px; }
 .data-table th:last-child, .data-table td:last-child { padding-right: 0; }
 
-.tx-table td { border-top-color: rgba(54, 62, 72, 0.6); }
+.tx-table td { border-top-color: color-mix(in srgb, var(--line) 60%, transparent); }
 .tx-table .month td { padding: 32px 0 8px; border: 0; font-size: 1rem; font-weight: 600; }
 .tx-table tbody .month:first-child td { padding-top: 12px; }
 .tx-table .month > td > span { float: right; font-size: 0.9333rem; font-weight: 400; color: var(--text-2); font-variant-numeric: tabular-nums; }
@@ -348,7 +371,7 @@ input[type="search"] { flex: 1 1 200px; max-width: 320px; min-width: 0; }
 .cover-year { font-size: 0.8667rem; color: var(--text-3); }
 .cover-cells { display: grid; grid-template-columns: repeat(12, 14px); gap: 4px; }
 .cell { width: 14px; height: 14px; border-radius: 3px; background: var(--keep); }
-.cell.none { background: var(--raised); }
+.cell.none { background: var(--sunken); }
 .cell.gap { background: none; border: 2px solid var(--bad); }
 .cell.check { background: var(--bad); }
 .cover-key { display: flex; flex-wrap: wrap; gap: 6px 20px; margin: 4px 0 32px; }
@@ -369,12 +392,12 @@ input[type="search"] { flex: 1 1 200px; max-width: 320px; min-width: 0; }
 .toast-region { position: fixed; inset: auto 24px 24px; z-index: 50; display: flex; justify-content: flex-end; pointer-events: none; }
 .toast {
   display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; max-width: 620px; padding: 8px 8px 8px 16px; pointer-events: auto;
-  background: var(--text); color: var(--ground); border-radius: 10px; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35); font-size: 0.9333rem;
+  background: var(--text); color: var(--ground); border-radius: 10px; box-shadow: var(--shadow); font-size: 0.9333rem;
 }
 .toast > span { flex: 1 1 auto; max-width: 100%; overflow-wrap: anywhere; }
 .toast-error { background: var(--bad); }
 .toast button { padding: 6px 10px; background: transparent; border: 0; border-radius: var(--control); color: inherit; cursor: pointer; }
-.toast button:hover { background: rgba(0, 0, 0, 0.1); }
+.toast button:hover { background: color-mix(in srgb, currentColor 14%, transparent); }
 .toast button:focus-visible { outline-color: var(--ground); }
 .toast-action { font-weight: 600; text-decoration: underline; text-underline-offset: 3px; }
 
@@ -444,7 +467,7 @@ input[type="search"] { flex: 1 1 200px; max-width: 320px; min-width: 0; }
   /* Each transaction becomes two lines, so that the amount is always visible. */
   .tx-table, .tx-table tbody { display: block; }
   .tx-table thead { display: none; }
-  .tx-table tr { display: grid; grid-template: "desc amt" "cat date" / minmax(0, 1fr) auto; gap: 0 12px; padding: 10px 0; border-top: 1px solid rgba(54, 62, 72, 0.6); }
+  .tx-table tr { display: grid; grid-template: "desc amt" "cat date" / minmax(0, 1fr) auto; gap: 0 12px; padding: 10px 0; border-top: 1px solid color-mix(in srgb, var(--line) 60%, transparent); }
   .tx-table tr.month { display: block; padding: 0; border: 0; }
   .tx-table tr:not(.month) td { padding: 0 !important; border: 0; }
   .tx-desc { grid-area: desc; }

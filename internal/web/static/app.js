@@ -33,6 +33,7 @@ const state = {
 const $ = (id) => document.getElementById(id);
 
 const DISMISSED_UPDATE_KEY = "spendbox_dismissed_update_at";
+const THEME_KEY = "spendbox_theme"; // index.html also reads it, before the first paint
 const NEW_CAT_VALUE = "__new__";
 const AUTO_CAT_VALUE = "__auto__";
 const CAT_PALETTE = [
@@ -1102,7 +1103,7 @@ function renderTrendChart() {
     ? `<span class="strip-key"><i class="key-spend"></i>spent <i class="key-keep"></i>kept${periods.some((p) => p.spend_cents > p.income_cents) ? ` <i class="key-over"></i>more than your income` : ""}</span>`
     : band ? `<span class="strip-key"><i class="key-band"></i>usual range</span>, from ${periods.filter((p) => p.in_basis).length} earlier ${unit}s.` : "";
   const part = !withIncome && periods.some((p) => p.compared_cents);
-  if (part) $("trend-note").innerHTML += ` The bright part of an earlier bar is ${ins.granularity === "yearly" ? esc(monthsText(ins.months)) : `the ${quarterPart(ins)} of that quarter`}.`;
+  if (part) $("trend-note").innerHTML += ` The solid part of an earlier bar is ${ins.granularity === "yearly" ? esc(monthsText(ins.months)) : `the ${quarterPart(ins)} of that quarter`}.`;
 
   const H = 210, padL = 46, padR = 4, padT = 18, padB = 40, minSlot = 9;
   const W = Math.max(box.clientWidth, padL + padR + periods.length * minSlot);
@@ -1797,7 +1798,9 @@ document.querySelectorAll(".btn-scan").forEach((btn) => btn.addEventListener("cl
 
 const menu = $("more-menu");
 document.addEventListener("click", (e) => {
-  if (menu.open && !(e.target instanceof Node && menu.querySelector("summary").contains(e.target))) menu.open = false;
+  // The menu stays open after a choice of the appearance, so that the user can compare.
+  const stays = [menu.querySelector("summary"), $("theme-picker")];
+  if (menu.open && !(e.target instanceof Node && stays.some((el) => el.contains(e.target)))) menu.open = false;
 });
 menu.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && menu.open) {
@@ -1805,6 +1808,22 @@ menu.addEventListener("keydown", (e) => {
     menu.querySelector("summary").focus();
   }
 });
+// Each browser keeps its own choice. "system" follows the device, and CSS does the rest.
+function setTheme(choice) {
+  const theme = ["light", "dark"].includes(choice) ? choice : "system";
+  document.documentElement.dataset.theme = theme;
+  $("theme-picker").querySelectorAll(".seg").forEach((b) => {
+    b.classList.toggle("active", b.dataset.themeChoice === theme);
+    b.setAttribute("aria-pressed", String(b.dataset.themeChoice === theme));
+  });
+  return theme;
+}
+setTheme(document.documentElement.dataset.theme);
+$("theme-picker").querySelectorAll(".seg").forEach((b) => b.addEventListener("click", () => {
+  const theme = setTheme(b.dataset.themeChoice);
+  try { localStorage.setItem(THEME_KEY, theme); } catch {}
+}));
+
 $("btn-check-update").addEventListener("click", () => attempt(async () => {
   toast("Checking for updates…");
   const st = await send("POST", "/api/update/check");

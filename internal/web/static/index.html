@@ -4,6 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>SpendBox</title>
+  <meta name="color-scheme" content="light dark">
+  <script>
+    // This runs before the first paint, so that the page does not flash in the wrong mode.
+    try { document.documentElement.dataset.theme = localStorage.getItem("spendbox_theme") || "system"; } catch {}
+  </script>
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/style.css">
 </head>
@@ -45,6 +50,14 @@
         <button class="btn-scan" type="button">Scan inbox</button>
         <button id="btn-check-update" type="button">Check for updates</button>
         <button id="btn-logout" type="button" class="hidden">Sign out</button>
+        <div class="menu-choice" id="theme-picker" role="group" aria-labelledby="theme-label">
+          <span id="theme-label">Appearance</span>
+          <div class="segmented segmented-small">
+            <button class="seg" type="button" data-theme-choice="system">System</button>
+            <button class="seg" type="button" data-theme-choice="light">Light</button>
+            <button class="seg" type="button" data-theme-choice="dark">Dark</button>
+          </div>
+        </div>
         <div class="menu-note">Version <span id="version-tag"></span></div>
       </div>
     </details>
