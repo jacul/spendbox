@@ -37,35 +37,38 @@
         <span id="version-tag" class="version-pill">v0.1.0</span>
       </div>
     </div>
-    <nav class="tabs" id="nav-tabs">
-      <button class="tab active" data-tab="overview">Overview</button>
-      <button class="tab" data-tab="label">Label Queue <span id="badge-uncat" class="badge hidden">0</span></button>
-      <button class="tab" data-tab="transactions">Transactions</button>
-      <button class="tab" data-tab="statements">Statements <span id="badge-review" class="badge badge-warn hidden">0</span></button>
-      <button class="tab" data-tab="rules">Rules</button>
+    <nav class="tabs" id="nav-tabs" aria-label="Main">
+      <a class="tab" data-tab="overview" href="#overview">Overview</a>
+      <a class="tab" data-tab="label" href="#label">Label Queue <span id="badge-uncat" class="badge hidden">0</span></a>
+      <a class="tab" data-tab="transactions" href="#transactions">Transactions</a>
+      <a class="tab" data-tab="statements" href="#statements">Statements <span id="badge-review" class="badge badge-warn hidden">0</span></a>
+      <a class="tab" data-tab="rules" href="#rules">Rules</a>
     </nav>
     <div class="topbar-actions">
-      <button id="btn-scan" class="btn btn-ghost btn-sm" title="Scan Inbox folder for new PDFs">Scan Inbox</button>
-      <button id="btn-check-update" class="btn btn-ghost btn-sm" title="Check GitHub Releases">Check Update</button>
-      <button id="btn-logout" class="btn btn-ghost btn-sm hidden" title="Sign out">Sign Out</button>
+      <button id="btn-scan" class="btn btn-ghost btn-sm" title="Look for new PDFs in the Inbox folder">Scan Inbox</button>
+      <details id="more-menu" class="menu">
+        <summary class="btn btn-ghost btn-sm" aria-label="More actions" title="More actions">⋯</summary>
+        <div class="menu-list">
+          <button id="btn-check-update" type="button">Check for updates</button>
+          <button id="btn-logout" type="button" class="hidden">Sign out</button>
+        </div>
+      </details>
     </div>
   </header>
 
   <main class="container">
-    <div id="toast" class="toast hidden"></div>
-
     <!-- OVERVIEW TAB -->
     <section id="tab-overview" class="tab-panel active">
-      <div class="toolbar">
-        <div class="segmented" id="granularity-picker">
-          <button class="seg active" data-g="monthly">Monthly</button>
+      <div class="toolbar wrap">
+        <div class="segmented" id="granularity-picker" role="group" aria-label="Group by">
+          <button class="seg" data-g="monthly">Monthly</button>
           <button class="seg" data-g="quarterly">Quarterly</button>
           <button class="seg" data-g="yearly">Yearly</button>
         </div>
-        <div class="toolbar-right">
-          <label class="inline-label">Period:
-            <select id="period-select"></select>
-          </label>
+        <div class="period-nav">
+          <button id="period-prev" class="btn btn-ghost btn-sm" aria-label="Earlier period" title="Earlier period">‹</button>
+          <select class="period-select" aria-label="Period"></select>
+          <button id="period-next" class="btn btn-ghost btn-sm" aria-label="Later period" title="Later period">›</button>
         </div>
       </div>
 
@@ -85,31 +88,33 @@
           <div id="kpi-savings" class="kpi-value">$0.00</div>
           <div id="kpi-savings-rate" class="kpi-sub">0.0% savings rate</div>
         </div>
-        <div class="kpi-card clickable" id="kpi-ext-transfers-card" title="Unpaired transfers to/from accounts outside SpendBox (e.g. brokerage or external savings). Positive = net cash pulled in; negative = net cash sent out. Click to view transfer rows.">
-          <div class="kpi-label">External Transfers</div>
-          <div id="kpi-ext-transfers" class="kpi-value">$0.00</div>
-          <div id="kpi-ext-transfers-sub" class="kpi-sub">No unpaired transfers</div>
-        </div>
-        <div class="kpi-card clickable" id="kpi-uncat-card">
-          <div class="kpi-label">Needs Labeling</div>
-          <div id="kpi-uncat" class="kpi-value warn">0</div>
-          <div class="kpi-sub">Click to open Label Queue</div>
-        </div>
+        <button type="button" class="kpi-card clickable" id="kpi-ext-transfers-card" title="Transfers to and from accounts that are not in SpendBox, such as a brokerage. A positive amount came in. A negative amount went out.">
+          <span class="kpi-label">External Transfers</span>
+          <span id="kpi-ext-transfers" class="kpi-value">$0.00</span>
+          <span id="kpi-ext-transfers-sub" class="kpi-sub">No unpaired transfers</span>
+        </button>
+        <button type="button" class="kpi-card clickable" id="kpi-uncat-card">
+          <span class="kpi-label">Needs Labeling</span>
+          <span id="kpi-uncat" class="kpi-value">0</span>
+          <span id="kpi-uncat-sub" class="kpi-sub">Open the Label Queue</span>
+        </button>
       </div>
 
       <div class="charts-grid">
         <div class="card">
           <div class="card-header">
             <h2>Income vs. Net Spending</h2>
-            <span class="muted small">Grouped by transaction date · click a bar to filter</span>
+            <span class="chart-legend small"><span><i class="key key-income"></i>Income</span><span><i class="key key-spend"></i>Net spending</span></span>
           </div>
+          <p class="muted small card-hint">If the bar stays below the income line, you saved money. Select a bar to see only that period.</p>
           <div id="trend-chart" class="chart-box"></div>
         </div>
         <div class="card">
           <div class="card-header">
             <h2>Category Breakdown</h2>
-            <span class="muted small">Refunds netted · click a category to drill down</span>
+            <span id="cat-period" class="muted small"></span>
           </div>
+          <p class="muted small card-hint">Refunds are subtracted. Select a category to see its transactions.</p>
           <div id="category-breakdown" class="cat-list"></div>
         </div>
       </div>
@@ -120,12 +125,19 @@
       <div class="card">
         <div class="card-header">
           <div>
-            <h2>Human Labeling Queue</h2>
-            <p class="muted small">Label one-off charges (like Target/Amazon/Venmo) individually, or save a merchant rule to auto-categorize all matching items now and in future statements.</p>
+            <h2>Label Queue</h2>
+            <p class="muted small">Choose a category for each merchant. A saved rule also labels matching transactions in future statements.</p>
           </div>
           <div class="header-actions">
-            <button id="btn-new-category" type="button" class="btn btn-ghost btn-sm">+ New Category</button>
             <span id="label-queue-count" class="pill">0 uncategorized</span>
+            <label class="inline-label">Sort
+              <select id="queue-sort">
+                <option value="amount">Largest amount</option>
+                <option value="count">Most transactions</option>
+                <option value="date">Newest</option>
+              </select>
+            </label>
+            <button id="btn-new-category" type="button" class="btn btn-ghost btn-sm">+ New Category</button>
           </div>
         </div>
         <div id="label-queue-list" class="queue-list"></div>
@@ -136,14 +148,22 @@
     <section id="tab-transactions" class="tab-panel">
       <div class="card">
         <div class="toolbar wrap">
-          <input id="tx-search" type="search" placeholder="Search merchant or description..." class="input">
-          <select id="tx-cat-filter" class="input"></select>
-          <select id="tx-acct-filter" class="input"></select>
-          <button id="tx-clear-filters" class="btn btn-ghost btn-sm">Clear Filters</button>
-          <span id="tx-result-count" class="muted small ml-auto">0 rows</span>
+          <input id="tx-search" type="search" placeholder="Search merchant or description" aria-label="Search transactions" class="input">
+          <select class="period-select" aria-label="Period"></select>
+          <select id="tx-cat-filter" aria-label="Category"></select>
+          <select id="tx-acct-filter" aria-label="Account"></select>
+          <select id="tx-sort" aria-label="Sort order">
+            <option value="newest">Newest first</option>
+            <option value="oldest">Oldest first</option>
+            <option value="out">Largest expense first</option>
+            <option value="in">Largest income first</option>
+            <option value="name">Description A–Z</option>
+          </select>
+          <button id="tx-clear-filters" class="btn btn-ghost btn-sm hidden">Clear filters</button>
         </div>
+        <div id="tx-totals" class="tx-totals muted small" aria-live="polite"></div>
         <div class="table-wrap">
-          <table class="data-table">
+          <table class="data-table tx-table">
             <thead>
               <tr>
                 <th>Date</th>
@@ -156,6 +176,8 @@
             <tbody id="tx-tbody"></tbody>
           </table>
         </div>
+        <div id="tx-empty" class="empty hidden">No transactions match these filters.</div>
+        <button id="tx-more" class="btn btn-ghost btn-block hidden"></button>
       </div>
     </section>
 
@@ -163,16 +185,17 @@
     <section id="tab-statements" class="tab-panel">
       <div id="needs-review-card" class="card warn-border hidden">
         <div class="card-header">
-          <h2>Needs Review (Failed Parsing or Checksum)</h2>
-          <span class="muted small">Files moved to sync/NeedsReview/</span>
+          <h2>Needs Review</h2>
+          <span class="muted small">Files are in sync/NeedsReview/</span>
         </div>
+        <p class="muted small card-hint">SpendBox did not import these files, because it could not read them or the totals do not agree. To try a file again, dismiss it here and put the PDF in the Inbox folder.</p>
         <div id="needs-review-list"></div>
       </div>
 
       <div class="card">
         <div class="card-header">
           <h2>Archived Statements</h2>
-          <span class="muted small">Verified penny-exact against statement summary totals</span>
+          <span class="muted small">SpendBox compares the rows with the totals on each statement</span>
         </div>
         <div class="table-wrap">
           <table class="data-table">
@@ -181,10 +204,10 @@
                 <th>Month</th>
                 <th>Account</th>
                 <th>Closing Date</th>
-                <th class="num">Rows</th>
+                <th class="num">Transactions</th>
                 <th class="num">Debits</th>
                 <th class="num">Credits</th>
-                <th>Reconciliation</th>
+                <th>Totals check</th>
               </tr>
             </thead>
             <tbody id="stmt-tbody"></tbody>
@@ -198,54 +221,72 @@
       <div class="card">
         <div class="card-header">
           <h2>Merchant Categorization Rules</h2>
-          <span class="muted small">Stored in plain YAML at config/rules.yaml · prefix with <code>re:</code> for regex</span>
+          <span class="muted small">Your rules win over starter rules and AI rules</span>
         </div>
         <form id="rule-form" class="rule-form">
-          <input id="rule-pattern" type="text" placeholder="Merchant substring (e.g. TRADER JOE) or re:^UBER" class="input" required>
-          <select id="rule-category" class="input" required></select>
-          <button type="submit" class="btn btn-primary btn-sm">Add Rule</button>
+          <label class="field-label grow">If the description contains
+            <input id="rule-pattern" type="text" placeholder="TRADER JOE" class="input" autocomplete="off" required>
+          </label>
+          <label class="field-label">Use this category
+            <select id="rule-category" class="cat-select" data-placeholder="Choose a category…" required></select>
+          </label>
+          <button type="submit" class="btn btn-primary">Add rule</button>
         </form>
+        <p class="muted small card-hint">For a regular expression, start with <code>re:</code>, for example <code>re:^UBER</code>. SpendBox saves rules in <code>config/rules.yaml</code>.</p>
+        <div class="toolbar wrap">
+          <input id="rule-search" type="search" placeholder="Search rules or categories" aria-label="Search rules" class="input">
+          <select id="rule-source" aria-label="Rule source">
+            <option value="all">All rules</option>
+            <option value="user">Your rules</option>
+            <option value="default">Starter rules</option>
+            <option value="llm">AI rules</option>
+          </select>
+          <span id="rules-count" class="muted small" aria-live="polite"></span>
+        </div>
         <div class="table-wrap">
-          <table class="data-table">
+          <table class="data-table rules-table">
             <thead>
               <tr>
                 <th>Pattern</th>
                 <th>Category</th>
-                <th>Source</th>
-                <th class="num">Action</th>
+                <th class="rule-source">Source</th>
+                <th><span class="sr-only">Action</span></th>
               </tr>
             </thead>
             <tbody id="rules-tbody"></tbody>
           </table>
         </div>
+        <div id="rules-empty" class="empty hidden">No rules match this search.</div>
       </div>
     </section>
   </main>
 
-  <!-- LOGIN OVERLAY (shown only when built-in password auth is enabled) -->
-  <div id="login-modal" class="modal hidden">
-    <form id="login-form" class="modal-card">
-      <h3>Sign in to SpendBox</h3>
-      <p class="muted small">Enter your SpendBox password to unlock financial analytics.</p>
-      <input id="login-password" type="password" class="input" placeholder="Password" autocomplete="current-password" required style="width:100%;margin-top:8px;">
-      <div id="login-error" class="small warn hidden" style="margin-top:8px;"></div>
+  <div id="toast-region" class="toast-region" role="status" aria-live="polite"></div>
+
+  <!-- LOGIN (shown only when built-in password auth is enabled) -->
+  <dialog id="login-modal" class="modal" aria-labelledby="login-title">
+    <form id="login-form">
+      <h3 id="login-title">Sign in to SpendBox</h3>
+      <label class="field-label">Password
+        <input id="login-password" type="password" class="input" autocomplete="current-password" required>
+      </label>
+      <div id="login-error" class="small warn form-error hidden" role="alert"></div>
       <div class="modal-actions">
-        <button type="submit" class="btn btn-primary">Sign In</button>
+        <button type="submit" class="btn btn-primary">Sign in</button>
       </div>
     </form>
-  </div>
+  </dialog>
 
-  <!-- NEW CATEGORY MODAL -->
-  <div id="category-modal" class="modal hidden">
-    <form id="category-form" class="modal-card">
-      <h3>New Category</h3>
-      <p class="muted small">Saved to <code>config/categories.yaml</code> and ready to use right away.</p>
-      <label class="field-label">Category Name
-        <input id="cat-name-input" type="text" class="input" placeholder="e.g. Childcare, Pets, Taxes" maxlength="60" required>
+  <!-- NEW CATEGORY -->
+  <dialog id="category-modal" class="modal" aria-labelledby="category-title">
+    <form id="category-form">
+      <h3 id="category-title">New category</h3>
+      <label class="field-label">Category name
+        <input id="cat-name-input" type="text" class="input" placeholder="Childcare" maxlength="60" autocomplete="off" required>
       </label>
       <div class="field-row">
-        <label class="field-label" style="flex:1;">Type
-          <select id="cat-kind-input" class="input">
+        <label class="field-label grow">Type
+          <select id="cat-kind-input">
             <option value="expense">Expense</option>
             <option value="income">Income</option>
             <option value="transfer">Transfer</option>
@@ -255,26 +296,23 @@
           <input id="cat-color-input" type="color" class="color-input" value="#3b82f6">
         </label>
       </div>
-      <div id="cat-form-error" class="small warn hidden" style="margin-top:8px;"></div>
+      <div id="cat-form-error" class="small warn form-error hidden" role="alert"></div>
       <div class="modal-actions">
         <button type="button" id="cat-modal-cancel" class="btn btn-ghost">Cancel</button>
-        <button type="submit" class="btn btn-primary">Create Category</button>
+        <button type="submit" class="btn btn-primary">Create category</button>
       </div>
     </form>
-  </div>
+  </dialog>
 
-  <!-- UPDATE CONFIRMATION MODAL -->
-  <div id="update-modal" class="modal hidden">
-    <div class="modal-card">
-      <h3>Confirm Manual Update</h3>
-      <p>Update SpendBox to <strong id="modal-target-ver"></strong>?</p>
-      <p class="muted small">This queues the root-owned <code>spendbox-updater.service</code>, which verifies SHA256SUMS, snapshots <code>/data/finance</code>, restarts the service, and automatically rolls back if health checks fail.</p>
-      <div class="modal-actions">
-        <button id="modal-cancel" class="btn btn-ghost">Cancel</button>
-        <button id="modal-confirm" class="btn btn-primary">Apply Update</button>
-      </div>
+  <!-- UPDATE CONFIRMATION -->
+  <dialog id="update-modal" class="modal" aria-labelledby="update-title">
+    <h3 id="update-title">Update SpendBox to <span id="modal-target-ver"></span>?</h3>
+    <p class="muted small">SpendBox makes a backup of your data, checks the download, and restarts. If the new version does not start correctly, SpendBox goes back to the current version.</p>
+    <div class="modal-actions">
+      <button type="button" id="modal-cancel" class="btn btn-ghost">Cancel</button>
+      <button type="button" id="modal-confirm" class="btn btn-primary">Update</button>
     </div>
-  </div>
+  </dialog>
 
   <script src="/app.js"></script>
 </body>

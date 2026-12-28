@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -57,7 +58,8 @@ type Server struct {
 	failedLogins int
 	lockouts     int // consecutive lockouts, for exponential backoff
 	lockedUntil  time.Time
-	loginMu      sync.Mutex // serializes password verification so parallel guesses cannot bypass the lockout
+	undos        []undoEntry // recent label and rule changes, newest last
+	loginMu      sync.Mutex  // serializes password verification so parallel guesses cannot bypass the lockout
 
 	mux *http.ServeMux
 }
@@ -175,6 +177,8 @@ func (s *Server) routes() {
 	// Auth + CSRF-protected write endpoints
 	s.mux.HandleFunc("POST /api/categories", s.withAuth(s.withCSRF(s.handleAddCategory)))
 	s.mux.HandleFunc("POST /api/label", s.withAuth(s.withCSRF(s.handleLabel)))
+	s.mux.HandleFunc("DELETE /api/label/{id}", s.withAuth(s.withCSRF(s.handleClearLabel)))
+	s.mux.HandleFunc("POST /api/undo", s.withAuth(s.withCSRF(s.handleUndo)))
 	s.mux.HandleFunc("POST /api/rules", s.withAuth(s.withCSRF(s.handleAddRule)))
 	s.mux.HandleFunc("DELETE /api/rules/{id}", s.withAuth(s.withCSRF(s.handleDeleteRule)))
 	s.mux.HandleFunc("POST /api/scan", s.withAuthOrInternal(s.handleScan))
@@ -428,17 +432,22 @@ func (s *Server) handleTransactions(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleLabel(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		TransactionID string `json:"transaction_id"`
-		CategoryID    string `json:"category_id"`
-		Note          string `json:"note"`
-		SaveRule      bool   `json:"save_rule"`
-		RulePattern   string `json:"rule_pattern"`
+		TransactionID  string   `json:"transaction_id"`
+		TransactionIDs []string `json:"transaction_ids"` // Labels more than one transaction in one step
+		CategoryID     string   `json:"category_id"`
+		Note           string   `json:"note"`
+		SaveRule       bool     `json:"save_rule"`
+		RulePattern    string   `json:"rule_pattern"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
 		return
 	}
-	if body.TransactionID == "" || body.CategoryID == "" {
+	ids := body.TransactionIDs
+	if body.TransactionID != "" {
+		ids = append([]string{body.TransactionID}, ids...)
+	}
+	if len(ids) == 0 || slices.Contains(ids, "") || body.CategoryID == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "transaction_id and category_id are required"})
 		return
 	}
@@ -446,21 +455,15 @@ func (s *Server) handleLabel(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown category_id"})
 		return
 	}
-	if err := s.store.SetOverride(model.Override{
-		TransactionID: body.TransactionID,
-		CategoryID:    body.CategoryID,
-		Note:          body.Note,
-	}); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
 
+	before := s.projectedTransactions()
+	var undos []store.Undo
 	var savedRule *model.Rule
 	if body.SaveRule {
 		pattern := strings.TrimSpace(body.RulePattern)
 		if pattern == "" {
-			for _, tx := range s.store.AllRawTransactions() {
-				if tx.ID == body.TransactionID {
+			for _, tx := range before {
+				if tx.ID == ids[0] {
 					pattern = tx.MerchantKey
 					break
 				}
@@ -472,21 +475,111 @@ func (s *Server) handleLabel(w http.ResponseWriter, r *http.Request) {
 				CategoryID: body.CategoryID,
 				Source:     "user",
 			}
-			if err := s.store.AddRule(rule); err != nil {
-				status := http.StatusInternalServerError
-				if errors.Is(err, store.ErrBroadRulePattern) {
-					status = http.StatusBadRequest
-				}
-				writeJSON(w, status, map[string]string{"error": err.Error()})
+			// Save the rule first: a rejected pattern must not leave a label behind.
+			undo, err := s.store.SaveRule(rule)
+			if err != nil {
+				writeRuleError(w, err)
 				return
 			}
+			undos = append(undos, undo)
 			savedRule = &rule
 		}
 	}
+	undo, err := s.store.SetOverrides(ids, body.CategoryID, body.Note)
+	if err != nil {
+		for _, u := range undos {
+			_ = u()
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	undos = append(undos, undo)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":         true,
-		"saved_rule": savedRule,
+		"ok":            true,
+		"saved_rule":    savedRule,
+		"changed_count": s.countCategoryChanges(before),
+		"undo_token":    s.rememberUndo(undos...),
 	})
+}
+
+// handleClearLabel removes a manual label, so that rules decide the category again.
+func (s *Server) handleClearLabel(w http.ResponseWriter, r *http.Request) {
+	undo, err := s.store.ClearOverride(r.PathValue("id"))
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "undo_token": s.rememberUndo(undo)})
+}
+
+// countCategoryChanges reports how many transactions have a different category than in before.
+func (s *Server) countCategoryChanges(before []model.Transaction) int {
+	old := make(map[string]string, len(before))
+	for _, tx := range before {
+		old[tx.ID] = tx.CategoryID
+	}
+	n := 0
+	for _, tx := range s.projectedTransactions() {
+		if cat, ok := old[tx.ID]; ok && cat != tx.CategoryID {
+			n++
+		}
+	}
+	return n
+}
+
+// maxUndo limits how many recent changes stay in memory for POST /api/undo.
+const maxUndo = 20
+
+type undoEntry struct {
+	token string
+	steps []store.Undo
+}
+
+func (s *Server) rememberUndo(steps ...store.Undo) string {
+	e := undoEntry{token: randomToken(), steps: steps}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.undos = append(s.undos, e)
+	if len(s.undos) > maxUndo {
+		s.undos = slices.Clone(s.undos[len(s.undos)-maxUndo:])
+	}
+	return e.token
+}
+
+func (s *Server) handleUndo(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Token string `json:"token"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Token == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "token required"})
+		return
+	}
+	s.mu.Lock()
+	i := slices.IndexFunc(s.undos, func(e undoEntry) bool { return e.token == body.Token })
+	if i < 0 {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusGone, map[string]string{"error": "this change is too old to undo"})
+		return
+	}
+	steps := s.undos[i].steps
+	s.undos = slices.Delete(s.undos, i, i+1)
+	s.mu.Unlock()
+
+	for _, step := range slices.Backward(steps) {
+		if err := step(); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func writeRuleError(w http.ResponseWriter, err error) {
+	status := http.StatusInternalServerError
+	if errors.Is(err, store.ErrBroadRulePattern) || errors.Is(err, store.ErrInvalidRulePattern) {
+		status = http.StatusBadRequest
+	}
+	writeJSON(w, status, map[string]string{"error": err.Error()})
 }
 
 func (s *Server) handleGetRules(w http.ResponseWriter, r *http.Request) {
@@ -547,24 +640,31 @@ func (s *Server) handleAddRule(w http.ResponseWriter, r *http.Request) {
 	}
 	rule.ID = "" // server-assigned; client IDs could collide and DeleteRule removes every match
 	rule.Source = "user"
-	if err := s.store.AddRule(rule); err != nil {
-		status := http.StatusInternalServerError
-		if errors.Is(err, store.ErrBroadRulePattern) {
-			status = http.StatusBadRequest
-		}
-		writeJSON(w, status, map[string]string{"error": err.Error()})
+	before := s.projectedTransactions()
+	undo, err := s.store.SaveRule(rule)
+	if err != nil {
+		writeRuleError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"changed_count": s.countCategoryChanges(before),
+		"undo_token":    s.rememberUndo(undo),
+	})
 }
 
 func (s *Server) handleDeleteRule(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	if err := s.store.DeleteRule(id); err != nil {
+	before := s.projectedTransactions()
+	undo, err := s.store.DeleteRule(r.PathValue("id"))
+	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"changed_count": s.countCategoryChanges(before),
+		"undo_token":    s.rememberUndo(undo),
+	})
 }
 
 func (s *Server) handleStatements(w http.ResponseWriter, r *http.Request) {

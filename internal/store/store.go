@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -378,25 +379,44 @@ func (s *Store) Rules() []model.Rule {
 // ErrBroadRulePattern is returned when a rule pattern is dangerously broad (e.g. bare "CHECK").
 var ErrBroadRulePattern = errors.New(`rule pattern "CHECK" is too broad (matches CHECKING and all paper checks); label checks individually or specify CHECK #<number>`)
 
+// ErrInvalidRulePattern is returned when the expression after "re:" is empty or does not compile.
+var ErrInvalidRulePattern = errors.New(`the expression after "re:" is not a valid regular expression`)
+
+// Undo restores the state from before one label or rule write.
+type Undo func() error
+
+func noUndo() error { return nil }
+
 // AddRule appends or updates a merchant rule in config/rules.yaml.
 // LLM-suggested rules (Source "llm") never modify an existing rule a human created or edited,
 // and never create rules for paper checks.
 func (s *Store) AddRule(rule model.Rule) error {
+	_, err := s.SaveRule(rule)
+	return err
+}
+
+// SaveRule does the same as AddRule and also returns the Undo for the write.
+func (s *Store) SaveRule(rule model.Rule) (Undo, error) {
 	pat := strings.TrimSpace(rule.Pattern)
 	if pat == "" {
-		return fmt.Errorf("rule pattern is required")
+		return nil, fmt.Errorf("rule pattern is required")
 	}
 	if rule.Source == "llm" && model.IsCheckMerchant(pat) {
-		return nil
+		return noUndo, nil
 	}
 	if strings.EqualFold(pat, "CHECK") {
-		return ErrBroadRulePattern
+		return nil, ErrBroadRulePattern
+	}
+	if expr, ok := strings.CutPrefix(pat, "re:"); ok {
+		if _, err := regexp.Compile(expr); err != nil || strings.TrimSpace(expr) == "" {
+			return nil, ErrInvalidRulePattern
+		}
 	}
 	dir := strings.ToLower(strings.TrimSpace(rule.Direction))
 	switch dir {
 	case "", "inflow", "outflow":
 	default:
-		return fmt.Errorf("invalid rule direction %q", rule.Direction)
+		return nil, fmt.Errorf("invalid rule direction %q", rule.Direction)
 	}
 	rule.Pattern = pat
 	rule.Direction = dir
@@ -406,26 +426,61 @@ func (s *Store) AddRule(rule model.Rule) error {
 	if rule.CreatedAt.IsZero() {
 		rule.CreatedAt = time.Now().UTC()
 	}
-	updated := false
-	for i := range s.rules {
-		if strings.EqualFold(s.rules[i].Pattern, rule.Pattern) && s.rules[i].Account == rule.Account && s.rules[i].Direction == rule.Direction {
-			if rule.Source == "llm" && s.rules[i].Source != "llm" {
-				return nil
-			}
-			s.rules[i].CategoryID = rule.CategoryID
-			s.rules[i].Source = rule.Source
-			s.rules[i].CreatedAt = rule.CreatedAt
-			updated = true
-			break
+	next := append([]model.Rule(nil), s.rules...)
+	idx := indexSameRule(next, rule)
+	var before *model.Rule
+	if idx >= 0 {
+		if rule.Source == "llm" && next[idx].Source != "llm" {
+			return noUndo, nil
 		}
-	}
-	if !updated {
+		prev := next[idx]
+		before = &prev
+		next[idx].CategoryID = rule.CategoryID
+		next[idx].Source = rule.Source
+		next[idx].CreatedAt = rule.CreatedAt
+	} else {
 		if rule.ID == "" || s.ruleIDExistsLocked(rule.ID) {
 			rule.ID = fmt.Sprintf("rule-%d", time.Now().UTC().UnixNano())
 		}
-		s.rules = append(s.rules, rule)
+		next = append(next, rule)
 	}
-	return config.SaveYAML(filepath.Join(s.dataDir, "config", "rules.yaml"), s.rules)
+	if err := s.saveRulesLocked(next); err != nil {
+		return nil, err
+	}
+
+	return func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		cur := append([]model.Rule(nil), s.rules...)
+		i := indexSameRule(cur, rule)
+		switch {
+		case i < 0:
+			return nil // The rule is already gone.
+		case before == nil:
+			cur = append(cur[:i], cur[i+1:]...)
+		default:
+			cur[i] = *before
+		}
+		return s.saveRulesLocked(cur)
+	}, nil
+}
+
+// indexSameRule finds the rule that has the same pattern, account, and direction (-1 = none).
+func indexSameRule(rules []model.Rule, r model.Rule) int {
+	for i := range rules {
+		if strings.EqualFold(rules[i].Pattern, r.Pattern) && rules[i].Account == r.Account && rules[i].Direction == r.Direction {
+			return i
+		}
+	}
+	return -1
+}
+
+func (s *Store) saveRulesLocked(next []model.Rule) error {
+	if err := config.SaveYAML(filepath.Join(s.dataDir, "config", "rules.yaml"), next); err != nil {
+		return err
+	}
+	s.rules = next
+	return nil
 }
 
 // ClearLLMRules removes all auto-generated rules (Source == "llm") while preserving user and default rules.
@@ -457,18 +512,44 @@ func (s *Store) ruleIDExistsLocked(id string) bool {
 	return false
 }
 
-// DeleteRule removes a rule by ID.
-func (s *Store) DeleteRule(id string) error {
+// DeleteRule removes a rule by ID. Undo puts the rule back at its earlier position,
+// because the first matching rule wins.
+func (s *Store) DeleteRule(id string) (Undo, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := make([]model.Rule, 0, len(s.rules))
-	for _, r := range s.rules {
-		if r.ID != id {
-			out = append(out, r)
-		}
+	type removedRule struct {
+		index int
+		rule  model.Rule
 	}
-	s.rules = out
-	return config.SaveYAML(filepath.Join(s.dataDir, "config", "rules.yaml"), s.rules)
+	var removed []removedRule
+	next := make([]model.Rule, 0, len(s.rules))
+	for i, r := range s.rules {
+		if r.ID == id {
+			removed = append(removed, removedRule{i, r})
+			continue
+		}
+		next = append(next, r)
+	}
+	if len(removed) == 0 {
+		return noUndo, nil
+	}
+	if err := s.saveRulesLocked(next); err != nil {
+		return nil, err
+	}
+
+	return func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		cur := append([]model.Rule(nil), s.rules...)
+		for _, rm := range removed {
+			if indexSameRule(cur, rm.rule) >= 0 {
+				continue // The user made the same rule again after the delete.
+			}
+			i := min(rm.index, len(cur))
+			cur = append(cur[:i], append([]model.Rule{rm.rule}, cur[i:]...)...)
+		}
+		return s.saveRulesLocked(cur)
+	}, nil
 }
 
 // Overrides returns a copy of manual transaction overrides.
@@ -482,13 +563,57 @@ func (s *Store) Overrides() map[string]model.Override {
 	return out
 }
 
-// SetOverride persists a manual per-transaction category/note override.
-func (s *Store) SetOverride(ov model.Override) error {
+// SetOverrides persists the same manual category and note for one or more transactions.
+func (s *Store) SetOverrides(txIDs []string, categoryID, note string) (Undo, error) {
+	now := time.Now().UTC()
+	return s.changeOverrides(txIDs, func(m map[string]model.Override, id string) {
+		m[id] = model.Override{TransactionID: id, CategoryID: categoryID, Note: note, UpdatedAt: now}
+	})
+}
+
+// ClearOverride removes a manual label, so that rules and transfer pairing decide the category again.
+func (s *Store) ClearOverride(txID string) (Undo, error) {
+	return s.changeOverrides([]string{txID}, func(m map[string]model.Override, id string) {
+		delete(m, id)
+	})
+}
+
+func (s *Store) changeOverrides(txIDs []string, change func(map[string]model.Override, string)) (Undo, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	ov.UpdatedAt = time.Now().UTC()
-	s.overrides[ov.TransactionID] = ov
-	return saveJSON(filepath.Join(s.dataDir, "state", "overrides.json"), s.overrides)
+	before := make(map[string]model.Override, len(txIDs))
+	next := maps.Clone(s.overrides)
+	for _, id := range txIDs {
+		if ov, ok := s.overrides[id]; ok {
+			before[id] = ov
+		}
+		change(next, id)
+	}
+	if err := s.saveOverridesLocked(next); err != nil {
+		return nil, err
+	}
+
+	return func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		cur := maps.Clone(s.overrides)
+		for _, id := range txIDs {
+			if ov, ok := before[id]; ok {
+				cur[id] = ov
+			} else {
+				delete(cur, id)
+			}
+		}
+		return s.saveOverridesLocked(cur)
+	}, nil
+}
+
+func (s *Store) saveOverridesLocked(next map[string]model.Override) error {
+	if err := saveJSON(filepath.Join(s.dataDir, "state", "overrides.json"), next); err != nil {
+		return err
+	}
+	s.overrides = next
+	return nil
 }
 
 // IsIngested checks whether a file content hash has already been processed.
