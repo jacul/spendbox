@@ -59,8 +59,8 @@ Open `http://127.0.0.1:8766` to explore 2 years of synthetic Checking + Credit C
 
 ## Installing on a Linux Server
 ```bash
-curl -fsSL https://raw.githubusercontent.com/<owner>/spendbox/v0.1.0/deploy/install.sh \
-  | SPENDBOX_GITHUB_REPO="<owner>/spendbox" sudo -E bash -s v0.1.0
+curl -fsSL https://raw.githubusercontent.com/<owner>/spendbox/v0.2.0/deploy/install.sh \
+  | SPENDBOX_GITHUB_REPO="<owner>/spendbox" sudo -E bash -s v0.2.0
 ```
 The installer creates an unprivileged `spendbox` user, generates an initial Web UI password (stored hashed in `/etc/spendbox/env`), installs `systemd` units, and starts the server on port `8766`.
 

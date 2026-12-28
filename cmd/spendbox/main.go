@@ -29,8 +29,8 @@ import (
 	"spendbox/internal/web"
 )
 
-// Version is overridden at build time via -ldflags "-X main.Version=v0.1.0".
-var Version = "v0.1.0-dev"
+// Version is overridden at build time via -ldflags "-X main.Version=v0.2.0".
+var Version = "v0.2.0-dev"
 
 func main() {
 	if len(os.Args) < 2 {

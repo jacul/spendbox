@@ -3,7 +3,7 @@ set -euo pipefail
 
 # SpendBox Installer for Ubuntu/Debian Linux
 # Usage (public repo — no GitHub token required):
-#   SPENDBOX_GITHUB_REPO="owner/spendbox" sudo -E bash install.sh [v0.1.0]
+#   SPENDBOX_GITHUB_REPO="owner/spendbox" sudo -E bash install.sh [v0.2.0]
 # Optional for private repos:
 #   SPENDBOX_GITHUB_TOKEN="github_pat_..."
 
