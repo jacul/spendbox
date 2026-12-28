@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>SpendBox</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -30,7 +31,7 @@
   </div>
 
   <header class="topbar">
-    <h1 class="brand">SpendBox</h1>
+    <h1 class="brand"><img src="/icon.svg" alt="" width="22" height="22">SpendBox</h1>
     <nav class="tabs" id="nav-tabs" aria-label="Main">
       <a class="tab" data-tab="overview" href="#overview">Overview</a>
       <a class="tab" data-tab="transactions" href="#transactions">Transactions</a>
@@ -52,16 +53,27 @@
   <main class="container">
     <!-- OVERVIEW: one answer first, then the reasons, then the context -->
     <section id="tab-overview" class="tab-panel active">
-      <div class="period-bar">
-        <div class="period-nav">
-          <button id="period-prev" class="btn btn-quiet" aria-label="Earlier period" title="Earlier period">‹</button>
-          <select id="ov-period" aria-label="Period"></select>
-          <button id="period-next" class="btn btn-quiet" aria-label="Later period" title="Later period">›</button>
+      <!-- The color of this area says it first: blue is normal, orange is more, green is less. -->
+      <div id="ov-hero" class="hero hidden">
+        <div class="period-bar">
+          <div class="period-nav">
+            <button id="period-prev" class="btn btn-quiet" aria-label="Earlier period" title="Earlier period">‹</button>
+            <select id="ov-period" aria-label="Period"></select>
+            <button id="period-next" class="btn btn-quiet" aria-label="Later period" title="Later period">›</button>
+          </div>
+          <div class="segmented" id="granularity-picker" role="group" aria-label="Group by">
+            <button class="seg" data-g="monthly">Month</button>
+            <button class="seg" data-g="quarterly">Quarter</button>
+            <button class="seg" data-g="yearly">Year</button>
+          </div>
         </div>
-        <div class="segmented" id="granularity-picker" role="group" aria-label="Group by">
-          <button class="seg" data-g="monthly">Month</button>
-          <button class="seg" data-g="quarterly">Quarter</button>
-          <button class="seg" data-g="yearly">Year</button>
+        <div class="hero-body">
+          <header class="answer" aria-live="polite">
+            <h2 id="ov-headline"></h2>
+            <p id="ov-why"></p>
+            <p id="ov-partial" class="note hidden"></p>
+          </header>
+          <div id="ov-gauge" class="gauge"></div>
         </div>
       </div>
 
@@ -73,12 +85,6 @@
 
       <div id="ov-body" class="overview hidden">
         <div class="ov-main">
-          <header class="answer" aria-live="polite">
-            <h2 id="ov-headline"></h2>
-            <p id="ov-why"></p>
-            <p id="ov-partial" class="note hidden"></p>
-          </header>
-
           <section class="trend" aria-labelledby="trend-title">
             <div class="section-head">
               <h3 id="trend-title"></h3>

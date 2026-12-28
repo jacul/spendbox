@@ -122,8 +122,9 @@ type Notice struct {
 
 // Bill is a repeating bill with its total in the period.
 type Bill struct {
-	Merchant string `json:"merchant"`
-	Cents    int64  `json:"cents"`
+	Merchant   string `json:"merchant"`
+	CategoryID string `json:"category_id,omitempty"`
+	Cents      int64  `json:"cents"`
 }
 
 // Coverage says up to which date an account has statements.
@@ -343,7 +344,8 @@ type ledger struct {
 	charges                      map[string][]charge // merchant -> purchases, oldest first
 	refunds                      map[string][]charge
 	unlabeledCount               map[string]int64
-	months                       []string // all months with transactions, oldest first
+	categoryOf                   map[string]string // merchant -> category of its newest purchase
+	months                       []string          // all months with transactions, oldest first
 }
 
 func addTo[K comparable](m map[K]map[string]int64, key K, month string, n int64) {
@@ -388,9 +390,10 @@ func newLedger(txs []model.Transaction, categories []model.Category) *ledger {
 	l := &ledger{
 		spend: map[string]int64{}, income: map[string]int64{}, extIn: map[string]int64{}, extOut: map[string]int64{},
 		category: map[string]map[string]int64{}, categoryCount: map[string]map[string]int64{}, merchant: map[seriesKey]map[string]int64{},
-		charges: map[string][]charge{}, refunds: map[string][]charge{}, unlabeledCount: map[string]int64{},
+		charges: map[string][]charge{}, refunds: map[string][]charge{}, unlabeledCount: map[string]int64{}, categoryOf: map[string]string{},
 	}
 	seen := map[string]bool{}
+	newest := map[string]string{}
 	for _, tx := range txs {
 		if len(tx.Date) < 7 {
 			continue
@@ -421,6 +424,9 @@ func newLedger(txs []model.Transaction, categories []model.Category) *ledger {
 			l.unlabeledCount[month]++
 		}
 		name := merchantOf(tx)
+		if tx.Date >= newest[name] {
+			newest[name], l.categoryOf[name] = tx.Date, tx.CategoryID
+		}
 		l.spend[month] -= tx.AmountCents
 		addTo(l.category, id, month, -tx.AmountCents)
 		addTo(l.categoryCount, id, month, 1)
@@ -669,7 +675,7 @@ func ComputeInsights(txs []model.Transaction, categories []model.Category, state
 			}
 		}
 		if inPeriod > 0 {
-			res.Bills = append(res.Bills, Bill{name, inPeriod})
+			res.Bills = append(res.Bills, Bill{name, l.categoryOf[name], inPeriod})
 		}
 	}
 	sort.SliceStable(res.Bills, func(i, j int) bool { return res.Bills[i].Cents > res.Bills[j].Cents })
