@@ -15,7 +15,7 @@ Self-hosted, local-only PDF bank statement analyzer built as a single static Go 
 go build -o spendbox ./cmd/spendbox
 ./spendbox demo -listen 127.0.0.1:8766
 ```
-Open `http://127.0.0.1:8766` to explore 3 months of synthetic Checking + Credit Card PDFs (transfer pairing, refund netting, human labeling queue, and 1 intentionally mismatched PDF in `NeedsReview`).
+Open `http://127.0.0.1:8766` to explore 2 years of synthetic Checking + Credit Card PDFs (transfer pairing, refund netting, human labeling queue, and 1 intentionally mismatched PDF in `NeedsReview`).
 
 ## Installing on a Linux Server
 ```bash
